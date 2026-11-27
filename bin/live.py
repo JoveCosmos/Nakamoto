@@ -83,15 +83,17 @@ _up = {}
 # the real block pace against x/mint's blocks_per_year (audit 2026-10-13): the chain credits
 # annual_provisions/blocks_per_year EVERY block, and blocks arrive ~20% faster than the parameter says, so the
 # nominal pool understated every APR. The factor comes from the up-list's own timestamps (~100 blocks); the
-# parameter is re-read daily. Unreadable -> the last factor, or nominal.
+# parameter is re-read every 10 minutes. Unreadable -> the last factor, or nominal. A chain whose mint params carry
+# no blocks_per_year mints by elapsed time (ADR-007, time-based minting): the nominal pool is the real one, factor 1.
 _mint = {"at": 0.0, "bpy": 0.0, "f": 1.0}
 
 
 def pace_factor():
     try:
-        if time.time() - _mint["at"] > 86400:
-            _mint["bpy"] = float(get(f"{API}/cosmos/mint/v1beta1/params")["params"]["blocks_per_year"])
+        if time.time() - _mint["at"] > 600:
+            _mint["bpy"] = float(get(f"{API}/cosmos/mint/v1beta1/params")["params"].get("blocks_per_year") or 0)
             _mint["at"] = time.time()
+            if not _mint["bpy"]: _mint["f"] = 1.0
         ks = sorted(_up)
         if len(ks) >= 20 and _mint["bpy"]:
             dt = (_up[ks[-1]][4] - _up[ks[0]][4]) / 1000.0

@@ -127,7 +127,8 @@ def _btime(h):
 BPY = 0.0
 PACE = 1.0
 try:
-    BPY = float(get(f"{API}/cosmos/mint/v1beta1/params")["params"]["blocks_per_year"])
+    # no blocks_per_year in the params: the chain mints by elapsed time (ADR-007), the nominal figures are the real ones
+    BPY = float(get(f"{API}/cosmos/mint/v1beta1/params")["params"].get("blocks_per_year") or 0)
     _pw = min(100_000, head - 2)
     _dt = _btime(head) - _btime(head - _pw)
     if _dt > 0 and BPY > 0:
