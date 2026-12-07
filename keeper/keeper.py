@@ -77,6 +77,7 @@ HEAD_S = 180
 # and a re-grant does not lift that
 EXP_MIN_S = 86400
 FEE_DAY = 8_000_000           # uphoton: 8 PHOTON per wallet per 24 hours (operator, 2026-10-01: was 3, under one full 60-move run ~7)
+PART_FEE_MAX = 7_500_000      # uphoton: the most one transaction can cost, the signer's 30M gas ceiling at its 0.25 price cap
 HOLD_S = 86400
 HOLD_WORDS = ("authorization not found", "authorization expired", "failed to get grant", "not enough delegation",
               "insufficient delegation", "no delegation", "delegation does not exist", "validator does not exist",
@@ -578,9 +579,9 @@ def restake_grants():
 
 def gas_price():
     """the uphoton a gas the signer pays: the chain's live x/dynamicfee price times its headroom (2026-10-09; was a
-    fixed 0.25, 25 times the floor), 0.25 when the price cannot be read. 1.25 MUST match the signer's GAS_HEAD
-    (2 until the audit of 2026-12-06)"""
-    try: return float(get("/cosmos/dynamicfee/v1/gas_price/uphoton")["price"]["amount"]) * 1.25
+    fixed 0.25, 25 times the floor), 0.25 when the price cannot be read. 1.25 and the 0.25 cap MUST match the signer's
+    GAS_HEAD and GAS_CAP (the headroom was 2 until the audit of 2026-12-06)"""
+    try: return min(float(get("/cosmos/dynamicfee/v1/gas_price/uphoton")["price"]["amount"]) * 1.25, 0.25)
     except Exception: return 0.25
 
 # ── validators Restake will not stake new rewards on (operator, 2026-10-23): jailed three times or more ever, or
@@ -1391,8 +1392,9 @@ def auto_apply(c, g, p, pid, dry, out, vals=None):
     # state.Update), and the signer refuses one over its own ceiling. Both refusals come before anything is signed, so
     # the part is halved and tried again, down to a single move. A validator that has been slashed costs many times the
     # usual 300k a move (CoreStake, 5.2M, 2026-10-22): past MAX_GAS_PER_MOVE an ordinary move is left for the operator,
-    # while a RESCUE (the source left the active set, so the stake earns nothing) goes ahead at any price and finishes
-    # itself over the runs that follow
+    # while a RESCUE (the source left the active set, so the stake earns nothing) goes ahead at any gas a move. Like every
+    # part it stays inside the wallet's daily fee budget (audit 2026-12-06): what the budget leaves waits out the hold
+    # and finishes over the runs that follow
     per = MAX_MOVES_TX
     GASRE = re.compile(r"gas (\d+)(?: is more than the ceiling |\D{0,12}> max )(\d+)")
     def over_gas(res):
@@ -1414,7 +1416,8 @@ def auto_apply(c, g, p, pid, dry, out, vals=None):
         k = 0
         while k < len(moves):
             # (audit 2026-12-06) the fee budget holds inside a run too: each part's fee goes into tx_log the moment it
-            # lands (below), so parts sent back to back (a rescue at any price) stop at FEE_DAY like any other day
+            # lands (below), and once the day is over FEE_DAY the next part waits. The part that crosses it has already
+            # gone, so a day can end up to one part over (PART_FEE_MAX at the most)
             if k and fee_hold(c, gr):
                 budget = moves[k:]; break
             per = fits(moves[k]["src"], per)          # what this validator's moves were last known to cost
@@ -1438,13 +1441,23 @@ def auto_apply(c, g, p, pid, dry, out, vals=None):
             RUN["txinfo"][r.get("txhash")] = {"at": now, "granter": gr, "msgs": len(part), "uatone": sum(int(e["amount"]) for e in part)}
             RUN["ap_uatone"] += sum(int(e["amount"]) for e in part); RUN["ap_gain"] += sum(float(e.get("gain", 0)) for e in part)
             sent.append(r.get("txhash"))
-            tx_cost([r.get("txhash")], c, "autopilot")
+            # its fee in the day's budget at once. A part the chain's index has not caught up with yet counts at an
+            # estimate meanwhile (gas used x 1.3 at the signer's price, the worst a part can cost when even that is
+            # missing), so a slow index never lets the next part through unchecked (ops review 2026-12-07); the run's
+            # end reads the real fee over it
+            if not tx_cost([r.get("txhash")], c, "autopilot")[1]:
+                gu = int(r.get("gas_used") or 0)
+                est = int(min(gu * 1.3, 30_000_000) * gas_price()) if gu else PART_FEE_MAX
+                c.execute("INSERT OR REPLACE INTO tx_log VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (r.get("txhash"), now, "autopilot", gr, len(part),
+                          sum(int(e["amount"]) for e in part), 0, 0, None, gu or None, est, None)); c.commit()
             k += len(part)
         else:
             moves = []
+    note = None
     if budget is not None:
         # what landed is done; the rest waits out the fee hold (fee_hold has told ops) and is planned again from the chain
-        log("granter=%s fee budget reached after %d of %d moves: %d wait for the hold" % (gr, len(p["moves"]) - len(budget), len(p["moves"]), len(budget)))
+        note = "partial: fee budget, %d of %d moves; the rest waits for the hold" % (len(p["moves"]) - len(budget), len(p["moves"]))
+        log("granter=%s %s" % (gr, note))
         moves = []
     ok = not moves
     kind, why, h = ("ok", "", r.get("txhash")) if ok else classify(r)
@@ -1455,7 +1468,7 @@ def auto_apply(c, g, p, pid, dry, out, vals=None):
         record_failed(c, gr, "autopilot", h, min(len(moves), per))
         held = hold_if(c, gr, r.get("error"))
     c.execute("INSERT INTO applied VALUES(?,?,?,?,?,?,?,?,?)", (now, gr, pid, "auto", ",".join(sent) or None, 0, 1 if ok else 0,
-              None if ok else ("%s: %s" % ("settled" if kind == "settle" else "will retry", json.dumps(r.get("error"))))[:300], 0))
+              note if ok else ("%s: %s" % ("settled" if kind == "settle" else "will retry", json.dumps(r.get("error"))))[:300], 0))
     c.commit(); out["last"] = public_last(r, kind)
     log("auto exec granter=%s plan=%s parts=%d sent=%s -> %s (%s)" % (gr, pid, -(-len(p["moves"]) // MAX_MOVES_TX), sent, r, kind))
     if sent:
@@ -1486,7 +1499,7 @@ def public_last(r, kind=None):
 
 def public_err(e):
     """an applied row's error as the public report shows it: the class word only (the full text stays in keeper.db)"""
-    if not e: return None
+    if not e or e.startswith("partial:"): return None      # a run the fee budget stopped part way: what ran is a success
     return "settled" if e.startswith("settled") else "pending" if "not yet found" in e else "retry"
 
 def record_moves(c, gr, moves, txhash, at):
