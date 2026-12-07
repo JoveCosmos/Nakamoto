@@ -76,7 +76,11 @@ HEAD_S = 180
 # (any code) hold it until the window passes; a failure that says the grant or the stake is gone holds it HOLD_S,
 # and a re-grant does not lift that
 EXP_MIN_S = 86400
-FEE_DAY = 8_000_000           # uphoton: 8 PHOTON per wallet per 24 hours (operator, 2026-10-01: was 3, under one full 60-move run ~7)
+FEE_DAY = 3_000_000           # uphoton: 3 PHOTON per wallet per 24 hours, rescues too (operator, 2026-12-07, from the real
+                              # log: the worst wallet-day ~0.35, a full 60-move rescue off the costliest validator seen ~1.9; was 8)
+# (operator, 2026-12-07) the treasury's day: every wallet's fees together in any 24 hours. Over it nothing is signed for
+# anyone until the window frees; the signer refuses at the same line itself (ATOMONE_FEE_DAY_MAX), so no bug here passes it
+TREASURY_DAY = 20_000_000     # uphoton: 20 PHOTON (the busiest real day ~7, a normal one ~3.7)
 PART_FEE_MAX = 7_500_000      # uphoton: the most one transaction can cost, the signer's 30M gas ceiling at its 0.25 price cap
 HOLD_S = 86400
 HOLD_WORDS = ("authorization not found", "authorization expired", "failed to get grant", "not enough delegation",
@@ -732,6 +736,8 @@ def restake_step(c, granter, rgs, vals, m, dry):
             return {"skip": "day full", "until": int(time.time()) + 3600}
         if live:
             r = execute_restake(granter, p); p["result"] = r
+            if treasury_refused(c, r):                  # the signer's treasury line: nothing signed, ops told once
+                return {"skip": "treasury fees over the daily limit", "until": treasury_hold(c)[1]}
             ok = "txhash" in r and "error" not in r
             if ok:
                 RUN["rs_done"] += 1; RUN["rs_txs"].append(r.get("txhash")); RUN["rs_rewards"] += int(p["rewards"]); RUN["rs_staked"] += int(amt)
@@ -1259,35 +1265,71 @@ def hold_if(c, gr, err):
     log("hold granter=%s for %d h: %s (%s)" % (gr, HOLD_S // 3600, why, w))
     return why
 
+def window_until(rows, cap, now):
+    """rows (at, fee) oldest first over cap: when enough of them age out of the 24-hour window to bring it back under"""
+    left, until = sum(f for _, f in rows), now
+    for at, f in rows:
+        left -= f; until = at + 86400
+        if left <= cap: break
+    return until
+
+def treasury_hold(c):
+    """(operator, 2026-12-07) every wallet's fees together in the last 24 hours (tx_log, any code) over TREASURY_DAY, or
+    the signer's own refusal at its line (kept until the time it gave): nothing is signed for anyone. Alerts ops once
+    per hold. Answers (why, until) or None"""
+    now = int(time.time())
+    row = c.execute("SELECT at FROM alert_sent WHERE granter='_treasury' AND k='signer' AND at>?", (now,)).fetchone()
+    rows = c.execute("SELECT at, fee_uphoton FROM tx_log WHERE at>? AND fee_uphoton IS NOT NULL ORDER BY at", (now - 86400,)).fetchall()
+    tot = sum(f for _, f in rows)
+    until = row[0] if row else 0
+    if tot > TREASURY_DAY: until = max(until, window_until(rows, TREASURY_DAY, now))
+    if not until: return None
+    if not c.execute("SELECT 1 FROM alert_sent WHERE granter='_treasury' AND k='fee_day' AND at>?", (now,)).fetchone():
+        alert("crit", "Autopilot and Restake stopped: fees over %g PHOTON in 24 hours" % (TREASURY_DAY / 1e6),
+              "All wallets together. Nothing is signed for anyone until " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(until)) + ".",
+              {"Fees, 24 hours": "{:,.4f} PHOTON".format(tot / 1e6), "Transactions": len(rows), "Stopped by": "the signer" if row else "the fee log"})
+        c.execute("INSERT OR REPLACE INTO alert_sent VALUES('_treasury', 'fee_day', ?)", (until,)); c.commit()
+    return "treasury fees over the daily limit", until
+
+def treasury_refused(c, r):
+    """the signer refused at its treasury line: kept until the time it gave (an hour when unreadable), ops told once
+    through treasury_hold, and the caller stops asking. Nothing was signed, so nothing counts in a day or a budget"""
+    text = json.dumps(r.get("error") or "")
+    if "treasury fee limit" not in text: return False
+    m = re.search(r"opens (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)", text)
+    until = calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S")) if m else int(time.time()) + 3600
+    c.execute("INSERT OR REPLACE INTO alert_sent VALUES('_treasury', 'signer', ?)", (max(until, int(time.time()) + 60),)); c.commit()
+    treasury_hold(c)
+    return True
+
 def fee_hold(c, gr):
     """(red team 2026-10-01) fees paid for this wallet in the last 24 hours (tx_log, any code) over FEE_DAY: held until
-    enough of them age out of the window. Alerts ops once per hold. Answers (why, until) or None"""
+    enough of them age out of the window; the treasury's day first. Alerts ops once per hold. Answers (why, until) or None"""
+    t = treasury_hold(c)
+    if t: return t
     now = int(time.time())
     rows = c.execute("SELECT at, fee_uphoton FROM tx_log WHERE granter=? AND at>? AND fee_uphoton IS NOT NULL ORDER BY at",
                      (gr, now - 86400)).fetchall()
     tot = sum(f for _, f in rows)
     if tot <= FEE_DAY: return None
-    left, until = tot, now
-    for at, f in rows:
-        left -= f; until = at + 86400
-        if left <= FEE_DAY: break
+    until = window_until(rows, FEE_DAY, now)
     row = c.execute("SELECT at FROM alert_sent WHERE granter=? AND k='fee_hold'", (gr,)).fetchone()
     if not row or row[0] <= now:
         alert("warn", "Autopilot wallet held: fees over %g PHOTON a day: %s" % (FEE_DAY / 1e6, short(gr)),
               "Its transactions cost more than the daily budget in the last 24 hours. Nothing is signed for it until "
-              + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(until)) + ", except moves off a validator outside the active set.",
+              + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(until)) + ".",
               {"Delegator": gr, "Fees, 24 hours": "{:,.4f} PHOTON".format(tot / 1e6), "Transactions": len(rows)})
         c.execute("INSERT OR REPLACE INTO alert_sent VALUES(?, 'fee_hold', ?)", (gr, until)); c.commit()
     return "fees over the daily budget", until
 
-def wallet_hold(c, gr, exp=None, need=None, fees=True):
+def wallet_hold(c, gr, exp=None, need=None):
     """(red team 2026-10-01) why nothing is signed for this wallet now, and until when: (why, until) or None. A hold after
-    a failure, the fee budget (unless fees=False), a grant ending within EXP_MIN_S (exp: its end, epoch s), and with need,
-    no room left in the day for that many more (Autopilot's plan fits the room itself)"""
+    a failure, the fee budget (the treasury's and the wallet's), a grant ending within EXP_MIN_S (exp: its end, epoch s),
+    and with need, no room left in the day for that many more (Autopilot's plan fits the room itself)"""
     now = int(time.time())
     row = c.execute("SELECT until, why FROM hold WHERE granter=? AND until>?", (gr, now)).fetchone()
     if row: return "held 24 hours: " + row[1], row[0]
-    f = fees and fee_hold(c, gr)
+    f = fee_hold(c, gr)
     if f: return f
     if exp is not None and exp - now < EXP_MIN_S: return "the grant ends within 24 hours", exp
     if need and moves_today(c, gr) + need > MAX_MOVES_DAY:
@@ -1298,7 +1340,6 @@ def wallet_hold(c, gr, exp=None, need=None, fees=True):
     return None
 
 HELD = {}
-RESCUE_LOOK = {}            # granter: when a wallet the fee budget holds was last looked at for stake to move off
 def held_log(gr, svc, h):
     """a hold is logged when it starts or its reason changes, not every tick"""
     k, v = (gr, svc), (h[0] if h else None)
@@ -1383,7 +1424,7 @@ def auto_apply(c, g, p, pid, dry, out, vals=None):
         return
     # in parts of at most MAX_MOVES_TX, one transaction each, in order; a part that fails stops the rest, and what
     # landed before it stays recorded (the retry plans again from the chain)
-    # rescues first (operator, 2026-12-07): the fee budget below holds back the rest, never them. A plan where one
+    # rescues first (operator, 2026-12-07): inside the day's fee budget they go before the rest. A plan where one
     # validator is both a source and a destination keeps its own order: a reorder could make a move transitive
     both = {e["src"] for e in p["moves"]} & {e["dst"] for e in p["moves"]}
     order = list(p["moves"]) if both else sorted(p["moves"], key=lambda e: bool(vals) and e["src"] in vals)
@@ -1397,8 +1438,9 @@ def auto_apply(c, g, p, pid, dry, out, vals=None):
     # state.Update), and the signer refuses one over its own ceiling. Both refusals come before anything is signed, so
     # the part is halved and tried again, down to a single move. A validator that has been slashed costs many times the
     # usual 300k a move (CoreStake, 5.2M, 2026-10-22): past MAX_GAS_PER_MOVE an ordinary move is left for the operator,
-    # while a RESCUE (the source left the active set, so the stake earns nothing) goes ahead at any price and finishes
-    # itself over the runs that follow
+    # while a RESCUE (the source left the active set, so the stake earns nothing) goes ahead at any gas a move. Like every
+    # part it stays inside the daily fee budget (operator, 2026-12-07): what the budget leaves waits out the hold and
+    # finishes over the runs that follow
     per = MAX_MOVES_TX
     GASRE = re.compile(r"gas (\d+)(?: is more than the ceiling |\D{0,12}> max )(\d+)")
     def over_gas(res):
@@ -1419,15 +1461,13 @@ def auto_apply(c, g, p, pid, dry, out, vals=None):
     else:
         k = 0
         while k < len(moves):
+            # (audit 2026-12-06) the fee budget holds inside a run too: each part's fee goes into tx_log the moment it
+            # lands (below), and once the day is over FEE_DAY, or every wallet's together over TREASURY_DAY, the next
+            # part waits. The part that crosses it has already gone, so a day can end up to one part over
+            if fee_hold(c, gr):
+                budget = moves[k:]; break
             per = fits(moves[k]["src"], per)          # what this validator's moves were last known to cost
             part = moves[k:k + per]
-            # (audit 2026-12-06) the fee budget holds inside a run too: each part's fee goes into tx_log the moment it
-            # lands (below), and once the day is over FEE_DAY the next part waits. The part that crosses it has already
-            # gone, so a day can end up to one part over (PART_FEE_MAX at the most). Rescues go on (operator, 2026-12-07)
-            if fee_hold(c, gr):
-                n = next((i for i, e in enumerate(part) if not rescue([e])), len(part))
-                if not n: budget = moves[k:]; break
-                part = part[:n]; per = n
             r = execute(gr, part)
             while over_gas(r):
                 permove, ceiling = gas_of(r, len(part))
@@ -1441,6 +1481,7 @@ def auto_apply(c, g, p, pid, dry, out, vals=None):
                 log("granter=%s %s gas a move: %d moves refused, trying %d%s" % (gr, "{:,}".format(permove) if permove else "?", len(part), per, ", rescue" if rescue(part) else ""))
                 part = moves[k:k + per]
                 r = execute(gr, part)
+            if treasury_refused(c, r): budget = moves[k:]; break      # the signer's treasury line: nothing was signed
             if not ("txhash" in r and "error" not in r): moves = moves[k:]; break
             record_moves(c, gr, part, r.get("txhash"), now); c.commit()
             RUN["ap_wallets"].add(gr); RUN["ap_moves"] += len(part); RUN["ap_txs"].append(r.get("txhash"))
@@ -1463,8 +1504,8 @@ def auto_apply(c, g, p, pid, dry, out, vals=None):
     if budget is not None:
         # what landed is done; the rest waits out the fee hold (fee_hold has told ops) and is planned again from the chain
         landed = order[:len(order) - len(budget)]
-        if not landed:                 # held from the start and no rescue in the plan: nothing was sent, nothing to record
-            log("granter=%s held by the fee budget, no move off a validator outside the active set in the plan" % gr)
+        if not landed:                 # stopped before its first part: nothing was sent, nothing to record
+            log("granter=%s stopped by the fee budget before its first part, nothing sent" % gr)
             return []
         note = "partial: fee budget, %d of %d moves; the rest waits for the hold" % (len(landed), len(order))
         log("granter=%s %s" % (gr, note))
@@ -1668,24 +1709,14 @@ def once(c, only=None, live=None, force=False):
                 else: due = True
             # (red team 2026-10-01) held: a failure that said the grant or stake is gone (a re-grant does not lift it), the
             # fee budget, a grant ending within 24 hours, a full day. The report says why
-            hold, pos, lift = wallet_hold(c, gr, g.get("exp_ts")), None, False
-            # held by the fee budget alone, a due wallet with stake free to move off a validator outside the active set
-            # runs anyway and sends only those moves (operator, 2026-12-07: getting off it comes first). Looked at once
-            # a slot, at a retry's time, and at once when a validator leaves; the report keeps the hold
-            again = max(slot0(), rt[0] if rt and rt[0] <= time.time() else 0)
-            if hold and due and gr not in adm["paused"] and (gr in evac or RESCUE_LOOK.get(gr, 0) < again) \
-                    and not wallet_hold(c, gr, g.get("exp_ts"), fees=False):
-                try: pos = position(gr, work); RESCUE_LOOK[gr] = int(time.time())
-                except Exception as e: log("position unreadable for %s: %s" % (short(gr), e))
-                if pos and any(r["op"] not in work and r["x"] - r["locked"] >= MIN_MOVE for r in pos[0]):
-                    lift = True; log("granter=%s over the fee budget: moves off validators outside the active set only" % gr)
+            hold = wallet_hold(c, gr, g.get("exp_ts"))
             held_log(gr, "autopilot", hold)
-            if hold and not lift:
+            if hold:
                 due = False; RUN["ap_held"] += 1
             if gr in adm["paused"]: due = False
             p = None
             if due:
-                rows, reds = pos or position(gr, work)
+                rows, reds = position(gr, work)
                 try: inactive_alert(c, gr, rows, reds, work)
                 except Exception as e: log("inactive alert failed for %s: %s" % (short(gr), e))
                 p = plan(g, rows, reds, work, m, room=MAX_MOVES_DAY - moves_today(c, gr)) or {"moves": []}

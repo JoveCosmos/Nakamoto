@@ -17,7 +17,9 @@
 // counted whatever its code; 30 authenticated requests a minute; every grant the request needs
 // read from the chain first and refused when missing or ending within GRANT_MIN_MS (red team
 // 2026-10-01: a grant expiring in flight fails at delivery and this account pays the fee);
-// a simulated gas ceiling and a timeout height on every transaction.
+// a simulated gas ceiling and a timeout height on every transaction; and the treasury's day (operator, 2026-12-07):
+// once the fees of everything broadcast in the last 24 hours, all delegators together, are over FEE_DAY_MAX, nothing
+// more is signed until they drop back under it.
 //
 // Independent of the payout signer: a different mnemonic, secret, Linux user, unit and
 // port. Neither process can read the other's credentials.
@@ -68,6 +70,10 @@ const MAX_GAS = +(process.env.ATOMONE_MAX_GAS || 30_000_000);   // after GAS_MAR
 // 7,561 transactions used at most 1.065 times their simulation (p99.9 1.055); running out of gas is the costly
 // failure (the fee is paid and nothing happens), so the margin stays well above that
 const GAS_MARGIN = 1.25;
+// (operator, 2026-12-07) the treasury's day: the fee of every transaction this account broadcasts, whatever its code,
+// all delegators together. The transaction that crosses the line has gone, so a day can end up to one transaction
+// over; keeper.py TREASURY_DAY holds at the same line first, this is the line no bug there can pass
+const FEE_DAY_MAX = +(process.env.ATOMONE_FEE_DAY_MAX || 20_000_000);   // uphoton: 20 PHOTON in any 24 hours
 const TIMEOUT_BLOCKS = 100;                                       // a tx not in a block by then can never land
 const REDEL_URL = "/cosmos.staking.v1beta1.MsgBeginRedelegate", DELEG_URL = "/cosmos.staking.v1beta1.MsgDelegate",
   WDRAW_URL = "/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward";
@@ -214,6 +220,34 @@ function dayLoad(log, now) {
   }
   console.log(`autopilot-signer: day log read, ${n} messages in the last 24 hours across ${log.size} delegators`);
 }
+// the treasury's day: [ms, uphoton] for every broadcast, oldest first, kept beside day.json as fees.json (written
+// after every broadcast, read back at start, so a restart does not reset it)
+const FEE_FILE = DAY_FILE ? path.join(path.dirname(DAY_FILE), "fees.json") : null;
+function feeHeld(log, now) {
+  while (log.length && log[0][0] <= now - DAY_MS) log.shift();
+  return log.reduce((a, x) => a + x[1], 0);
+}
+function feeOpens(log, now) {   // when the window is back under FEE_DAY_MAX
+  let left = feeHeld(log, now), at = now;
+  for (const [t, f] of log) { if (left <= FEE_DAY_MAX) break; left -= f; at = t + DAY_MS; }
+  return at;
+}
+function feeRecord(log, uphoton, now) {
+  log.push([now, uphoton]);
+  if (!FEE_FILE) return;
+  try { fs.writeFileSync(FEE_FILE + ".tmp", JSON.stringify(log.filter(x => x[0] > now - DAY_MS)), { mode: 0o600 }); fs.renameSync(FEE_FILE + ".tmp", FEE_FILE); }
+  catch (e) { console.error("autopilot-signer: could not keep the fee log: " + e.message); }
+}
+function feeLoad(log, now) {
+  if (!FEE_FILE) { console.log("autopilot-signer: no StateDirectory - the treasury's day is kept in memory only"); return; }
+  let d = [];
+  try { d = JSON.parse(fs.readFileSync(FEE_FILE, "utf8")); }
+  catch (e) { if (e.code !== "ENOENT") console.error("autopilot-signer: fee log unreadable, starting empty: " + e.message); return; }
+  for (const x of Array.isArray(d) ? d : [])
+    if (Array.isArray(x) && Number.isFinite(x[0]) && Number.isFinite(x[1]) && x[1] >= 0 && x[0] > now - DAY_MS && x[0] <= now + 60_000) log.push([x[0], x[1]]);
+  log.sort((a, b) => a[0] - b[0]);
+  console.log(`autopilot-signer: fee log read, ${(feeHeld(log, now) / 1e6).toFixed(4)} PHOTON in the last 24 hours (at most ${FEE_DAY_MAX / 1e6})`);
+}
 // every caller together: at most RATE_MAX requests in any RATE_MS
 function rateTake(stamps, now) {
   while (stamps.length && stamps[0] <= now - RATE_MS) stamps.shift();
@@ -330,8 +364,9 @@ async function delegated(query, delegator, validator) {
     throw e;
   }
 }
-const capLog = new Map(), rateLog = [];
+const capLog = new Map(), rateLog = [], feeLog = [];
 dayLoad(capLog, Date.now());
+feeLoad(feeLog, Date.now());
 // the grants granter -> this signer for each message type: its expiry in ms, null with none, undefined when there is
 // no grant (the chain answers "not found" for a missing or expired one); any other error is thrown (a 500, no tx)
 async function grantsFor(query, granter, grantee, types) {
@@ -379,17 +414,21 @@ async function gasPrice(client) {
 }
 
 async function signChecked(client, sender, granter, msgs, memo, moving) {
+  // the treasury's day first: past it nothing is simulated or signed (keeper.py reads "treasury fee limit" and "opens")
+  const spent = feeHeld(feeLog, Date.now());
+  if (spent > FEE_DAY_MAX) return { refused: `treasury fee limit: ${(spent / 1e6).toFixed(4)} PHOTON in 24 hours, over ${FEE_DAY_MAX / 1e6}; opens ${new Date(feeOpens(feeLog, Date.now())).toISOString().slice(0, 19)}Z` };
   const gas = await client.simulate(sender, msgs, memo);
   const limit = Math.ceil(gas * GAS_MARGIN);
   if (limit > MAX_GAS) return { refused: `gas ${limit} is more than the ceiling ${MAX_GAS}` };
   const height = await client.getHeight();
+  const fee = calculateFee(limit, await gasPrice(client)), cost = Number(fee.amount[0].amount);
   try {
-    const result = await client.signAndBroadcast(sender, msgs, calculateFee(limit, await gasPrice(client)), memo, BigInt(height + TIMEOUT_BLOCKS));
-    capRecord(capLog, granter, moving, Date.now());
+    const result = await client.signAndBroadcast(sender, msgs, fee, memo, BigInt(height + TIMEOUT_BLOCKS));
+    capRecord(capLog, granter, moving, Date.now()); feeRecord(feeLog, cost, Date.now());
     if (result.code === 0) setCache.at = 0;
     return { result };
   } catch (e) {
-    if (e && e.txId) { capRecord(capLog, granter, moving, Date.now()); setCache.at = 0; }
+    if (e && e.txId) { capRecord(capLog, granter, moving, Date.now()); feeRecord(feeLog, cost, Date.now()); setCache.at = 0; }
     throw e;
   }
 }
