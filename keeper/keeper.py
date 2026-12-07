@@ -1298,7 +1298,7 @@ def wallet_hold(c, gr, exp=None, need=None, fees=True):
     return None
 
 HELD = {}
-RESCUE_LOOK = {}            # granter: the slot a wallet the fee budget holds was last looked at for stake to move off
+RESCUE_LOOK = {}            # granter: when a wallet the fee budget holds was last looked at for stake to move off
 def held_log(gr, svc, h):
     """a hold is logged when it starts or its reason changes, not every tick"""
     k, v = (gr, svc), (h[0] if h else None)
@@ -1383,8 +1383,10 @@ def auto_apply(c, g, p, pid, dry, out, vals=None):
         return
     # in parts of at most MAX_MOVES_TX, one transaction each, in order; a part that fails stops the rest, and what
     # landed before it stays recorded (the retry plans again from the chain)
-    # rescues first (operator, 2026-12-07): the fee budget below holds back the rest, never them
-    order = sorted(p["moves"], key=lambda e: bool(vals) and e["src"] in vals)
+    # rescues first (operator, 2026-12-07): the fee budget below holds back the rest, never them. A plan where one
+    # validator is both a source and a destination keeps its own order: a reorder could make a move transitive
+    both = {e["src"] for e in p["moves"]} & {e["dst"] for e in p["moves"]}
+    order = list(p["moves"]) if both else sorted(p["moves"], key=lambda e: bool(vals) and e["src"] in vals)
     moves, sent, r = order, [], {}
     # the chain's own gas window: the dynamicfee post-handler refuses a transaction whose gas would carry the block past
     # its maximum (x/dynamicfee state.Update, "gas N > max 100000000"), and the simulation fails before anything is
@@ -1666,19 +1668,19 @@ def once(c, only=None, live=None, force=False):
                 else: due = True
             # (red team 2026-10-01) held: a failure that said the grant or stake is gone (a re-grant does not lift it), the
             # fee budget, a grant ending within 24 hours, a full day. The report says why
-            hold, pos = wallet_hold(c, gr, g.get("exp_ts")), None
+            hold, pos, lift = wallet_hold(c, gr, g.get("exp_ts")), None, False
             # held by the fee budget alone, a due wallet with stake free to move off a validator outside the active set
             # runs anyway and sends only those moves (operator, 2026-12-07: getting off it comes first). Looked at once
-            # a slot, and at once when a validator leaves
-            if hold and due and gr not in adm["paused"] and (gr in evac or RESCUE_LOOK.get(gr) != slot0()) \
+            # a slot, at a retry's time, and at once when a validator leaves; the report keeps the hold
+            again = max(slot0(), rt[0] if rt and rt[0] <= time.time() else 0)
+            if hold and due and gr not in adm["paused"] and (gr in evac or RESCUE_LOOK.get(gr, 0) < again) \
                     and not wallet_hold(c, gr, g.get("exp_ts"), fees=False):
-                RESCUE_LOOK[gr] = slot0()
-                try: pos = position(gr, work)
+                try: pos = position(gr, work); RESCUE_LOOK[gr] = int(time.time())
                 except Exception as e: log("position unreadable for %s: %s" % (short(gr), e))
                 if pos and any(r["op"] not in work and r["x"] - r["locked"] >= MIN_MOVE for r in pos[0]):
-                    hold = None; log("granter=%s over the fee budget: moves off validators outside the active set only" % gr)
+                    lift = True; log("granter=%s over the fee budget: moves off validators outside the active set only" % gr)
             held_log(gr, "autopilot", hold)
-            if hold:
+            if hold and not lift:
                 due = False; RUN["ap_held"] += 1
             if gr in adm["paused"]: due = False
             p = None
