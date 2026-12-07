@@ -12,13 +12,13 @@ a move's destination must be bonded, not jailed and inside the keeper's window (
 n-3 of the bonded set, `BOTTOM = 34`, `EDGE = 3` in both `server.mjs` and `keeper.py`), and the
 delegator must hold at least the amount at each source; a restake stakes only on a bonded,
 unjailed validator ranked n-3 or higher; at most `MAX_MOVES_DAY` redelegations and delegations per
-delegator in any 24 hours, every broadcast counted whatever its code (in memory: a restart clears it);
+delegator in any 24 hours, every broadcast counted whatever its code (kept in the StateDirectory's day.json, so a restart keeps it);
 every grant the request needs (REDELEGATE for a move; the reward claim and DELEGATE for a restake) read
 from the chain first, refused (409) when missing or ending within an hour; the secret checked first, then
 30 authenticated requests a minute (429): an unauthenticated call is 401 and spends nothing (red team
 2026-10-01); a memo
 over 64 characters or with control characters is refused; every tx is simulated first and
-refused when gas x 1.4 passes `ATOMONE_MAX_GAS`, and carries a timeout height 100 blocks ahead.
+refused when gas x 1.25 passes `ATOMONE_MAX_GAS`, and carries a timeout height 100 blocks ahead.
 
 Shares nothing with the payout signer (`gata-signer`, :8787):
 
@@ -57,7 +57,7 @@ systemd-creds encrypt --name=autopilot_mnemonic - /etc/atomone-autopilot/mnemoni
 head -c 32 /dev/urandom | base64 | tr -d '/+=' | systemd-creds encrypt --name=autopilot_secret - /etc/atomone-autopilot/secret.cred
 chmod 600 /etc/atomone-autopilot/*.cred
 printf 'BIND=10.9.0.2\nPORT=8788\nATOMONE_RPC=https://atomone-rpc.gatadao.com,https://atomone-rpc.polkachu.com\n' > /etc/atomone-autopilot/signer.env
-#    optional: ATOMONE_MAX_GAS=30000000 (the default; the gas limit after the 1.4 margin: 60 moves at ~334k gas each)
+#    optional: ATOMONE_MAX_GAS=30000000 (the default; the gas limit after the 1.25 margin: 60 moves at ~334k gas each)
 chown root:atomone-autopilot /etc/atomone-autopilot/signer.env && chmod 640 /etc/atomone-autopilot/signer.env
 
 # 4. the unit, reachable only from the app box over WireGuard
@@ -91,7 +91,7 @@ logs every refusal as `exec granter=... refused: <why>` / `restake granter=... r
 the `.prev` copy once a 00:00 or 12:00 UTC run has gone through.
 
 Environment (`signer.env`, all optional except on the testnet box): `BIND`, `PORT`, `ATOMONE_RPC`,
-`CHAIN_ID` (default `atomone-1`), `ATOMONE_GAS_PRICE` (default `0.25uphoton`, paid only when the chain's live x/dynamicfee price cannot be read; otherwise the live price times `ATOMONE_GAS_HEADROOM`, default 2), `MAX_MOVES` (default 60, messages in one request: one transaction, about 20M gas of the block's 100M), `MAX_MOVES_DAY` (default 60, per delegator in any 24 hours; keep it at the keeper's 60), `ATOMONE_MAX_GAS` (default 30000000: 60 moves at ~334k gas each, times the 1.4 margin).
+`CHAIN_ID` (default `atomone-1`), `ATOMONE_GAS_PRICE` (default `0.25uphoton`, paid only when the chain's live x/dynamicfee price cannot be read; otherwise the live price times `ATOMONE_GAS_HEADROOM`, default 1.25, capped at `ATOMONE_GAS_PRICE_CAP`), `MAX_MOVES` (default 60, messages in one request: one transaction, about 20M gas of the block's 100M), `MAX_MOVES_DAY` (default 60, per delegator in any 24 hours; keep it at the keeper's 60), `ATOMONE_MAX_GAS` (default 30000000: 60 moves at ~334k gas each, times the 1.25 margin).
 Rotate the secret: re-run step 3's first line, restart, update the app box.
 Retire it: `systemctl disable --now atomone-autopilot-signer`; every grant to its address goes inert.
 

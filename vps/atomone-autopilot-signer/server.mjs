@@ -11,9 +11,9 @@
 // to stake a delegator's own liquid ATONE, whatever the keeper asks. It cannot
 // grant. Fees are PHOTON from this account's own balance.
 // Its own policy, whatever the keeper asks (audit 2026-09-30): a move goes only to a bonded,
-// unjailed validator inside the keeper's window (ranks 21 to n-3) and only out of what the
-// delegator holds at the source; a restake stakes only on a bonded, unjailed validator ranked
-// n-3 or higher; at most MAX_MOVES_DAY stake-moving messages per delegator a day, every broadcast
+// unjailed validator inside the keeper's window (below the largest fifth and above the bottom
+// guard, apEdge) and only out of what the delegator holds at the source; a restake stakes only
+// on a bonded, unjailed validator above the bottom guard; at most MAX_MOVES_DAY stake-moving messages per delegator a day, every broadcast
 // counted whatever its code; 30 authenticated requests a minute; every grant the request needs
 // read from the chain first and refused when missing or ending within GRANT_MIN_MS (red team
 // 2026-10-01: a grant expiring in flight fails at delivery and this account pays the fee);
@@ -51,8 +51,10 @@ const PREFIX = "atone", CHAIN_ID = process.env.CHAIN_ID || "atomone-1";   // tes
 const GAS = process.env.ATOMONE_GAS_PRICE || "0.25uphoton";   // only when the chain's own price cannot be read
 // (2026-10-09) the chain prices gas itself (x/dynamicfee, 0.01 uphoton at its floor) and every node takes that price, so a
 // fixed 0.25 paid 25 times what was needed. Each transaction now pays the live price times GAS_HEAD, room for the price
-// to rise while it waits for a block
-const GAS_HEAD = +(process.env.ATOMONE_GAS_HEADROOM || 2);
+// to rise while it waits for a block. (audit 2026-12-06) 2 became 1.25: the price sat at the 0.01 floor for every one of
+// 4,195 transactions in 30 days (blocks near 0.1% full; it rises only past 50%), and a price that outruns the headroom
+// only refuses the transaction (the ante fails before any fee is taken) and the keeper tries again
+const GAS_HEAD = +(process.env.ATOMONE_GAS_HEADROOM || 1.25);
 // (audit 2026-10-13) the live price times the headroom is CAPPED at the old fixed price: x/dynamicfee can climb
 // 1.5x per congested block, and a runaway (or a wrong answer from a fallback RPC) must cost at most what the
 // fixed-price days did, never the treasury. 0.25 uphoton/gas caps a 30M-gas transaction at 7.5 PHOTON.
@@ -61,7 +63,11 @@ const RPCS = (process.env.ATOMONE_RPC || "https://atomone-rpc.gatadao.com,https:
 const BIND = process.env.BIND || "10.9.0.2", PORT = +(process.env.PORT || 8788);
 const MAX_MOVES = +(process.env.MAX_MOVES || 60);              // messages in one request (one transaction); 60 moves ~ 20M gas of the block's 100M
 const MAX_MOVES_DAY = +(process.env.MAX_MOVES_DAY || 60);      // per delegator in any 24 hours; MUST match keeper.py (operator, 2026-10-01)
-const MAX_GAS = +(process.env.ATOMONE_MAX_GAS || 30_000_000);   // after the 1.4 margin; 7 redelegations used 2.4M
+const MAX_GAS = +(process.env.ATOMONE_MAX_GAS || 30_000_000);   // after GAS_MARGIN; 7 redelegations used 2.4M
+// the gas limit is the simulation times GAS_MARGIN, and the whole limit is paid. (audit 2026-12-06) 1.4 became 1.25:
+// 7,561 transactions used at most 1.065 times their simulation (p99.9 1.055); running out of gas is the costly
+// failure (the fee is paid and nothing happens), so the margin stays well above that
+const GAS_MARGIN = 1.25;
 const TIMEOUT_BLOCKS = 100;                                       // a tx not in a block by then can never land
 const REDEL_URL = "/cosmos.staking.v1beta1.MsgBeginRedelegate", DELEG_URL = "/cosmos.staking.v1beta1.MsgDelegate",
   WDRAW_URL = "/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward";
@@ -374,7 +380,7 @@ async function gasPrice(client) {
 
 async function signChecked(client, sender, granter, msgs, memo, moving) {
   const gas = await client.simulate(sender, msgs, memo);
-  const limit = Math.ceil(gas * 1.4);
+  const limit = Math.ceil(gas * GAS_MARGIN);
   if (limit > MAX_GAS) return { refused: `gas ${limit} is more than the ceiling ${MAX_GAS}` };
   const height = await client.getHeight();
   try {
