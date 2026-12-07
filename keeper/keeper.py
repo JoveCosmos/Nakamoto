@@ -61,7 +61,6 @@ BIG_GAIN_ATONE = 100.0        # needs its gain moves to pay at least 100 ATONE a
                               # jailed-often or inactive validator still goes with no minimum: getting off it is priority
 MAX_MOVES_DAY = 60            # per wallet in any 24 hours (operator, 2026-10-01: a large wallet finishes in one run); the signer's MAX_MOVES_DAY
 MAX_MOVES_TX = 60             # per transaction (operator, 2026-10-01: one transaction, ~20M gas of the block's 100M); the signer's MAX_MOVES
-RS_EDGE = 3                   # (unused since 2026-11-04: Restake takes Autopilot's bottom guard, ap_edge)
 MIN_MOVE = 1_000_000          # no move under 1 ATONE: dust uses a pair entry and a move slot for nothing
 # A move off a validator that has been slashed makes the chain replay the delegation's reward history: CoreStake
 # (2,219 delegators, one slash) prices at 5.2M a move against the usual 300k, measured 2026-10-22, and a 21-move plan
@@ -578,9 +577,10 @@ def restake_grants():
     return {k: v for k, v in out.items() if v.get("claim") and v.get("stake")}
 
 def gas_price():
-    """the uphoton a gas the signer pays: the chain's live x/dynamicfee price times its 2x headroom (2026-10-09; was a
-    fixed 0.25, 25 times the floor), 0.25 when the price cannot be read"""
-    try: return float(get("/cosmos/dynamicfee/v1/gas_price/uphoton")["price"]["amount"]) * 2
+    """the uphoton a gas the signer pays: the chain's live x/dynamicfee price times its headroom (2026-10-09; was a
+    fixed 0.25, 25 times the floor), 0.25 when the price cannot be read. 1.25 MUST match the signer's GAS_HEAD
+    (2 until the audit of 2026-12-06)"""
+    try: return float(get("/cosmos/dynamicfee/v1/gas_price/uphoton")["price"]["amount"]) * 1.25
     except Exception: return 0.25
 
 # ── validators Restake will not stake new rewards on (operator, 2026-10-23): jailed three times or more ever, or
@@ -1407,11 +1407,16 @@ def auto_apply(c, g, p, pid, dry, out, vals=None):
     def fits(src, want):
         seen = GAS_SEEN.get(src)
         return max(1, min(want, seen[1] // seen[0])) if seen and seen[0] > 0 else want
+    budget = None
     if moves_today(c, gr) + len(moves) > MAX_MOVES_DAY:
         r = {"error": "daily move limit (%d) reached" % MAX_MOVES_DAY}
     else:
         k = 0
         while k < len(moves):
+            # (audit 2026-12-06) the fee budget holds inside a run too: each part's fee goes into tx_log the moment it
+            # lands (below), so parts sent back to back (a rescue at any price) stop at FEE_DAY like any other day
+            if k and fee_hold(c, gr):
+                budget = moves[k:]; break
             per = fits(moves[k]["src"], per)          # what this validator's moves were last known to cost
             part = moves[k:k + per]
             r = execute(gr, part)
@@ -1433,9 +1438,14 @@ def auto_apply(c, g, p, pid, dry, out, vals=None):
             RUN["txinfo"][r.get("txhash")] = {"at": now, "granter": gr, "msgs": len(part), "uatone": sum(int(e["amount"]) for e in part)}
             RUN["ap_uatone"] += sum(int(e["amount"]) for e in part); RUN["ap_gain"] += sum(float(e.get("gain", 0)) for e in part)
             sent.append(r.get("txhash"))
+            tx_cost([r.get("txhash")], c, "autopilot")
             k += len(part)
         else:
             moves = []
+    if budget is not None:
+        # what landed is done; the rest waits out the fee hold (fee_hold has told ops) and is planned again from the chain
+        log("granter=%s fee budget reached after %d of %d moves: %d wait for the hold" % (gr, len(p["moves"]) - len(budget), len(p["moves"]), len(budget)))
+        moves = []
     ok = not moves
     kind, why, h = ("ok", "", r.get("txhash")) if ok else classify(r)
     held = None
@@ -1792,8 +1802,9 @@ def signer_health(c):
             c.execute("DELETE FROM alert_sent WHERE granter='_signer' AND k='down'"); c.commit()
 
 # the money that keeps the service running (operator, 2026-10-01), to Discord: on mainnet the signer's PHOTON (the
-# treasury that pays every fee) under 15; on testnet the same account is the faucet: under 100 ATONE or 10 PHOTON
-LOW = {"mainnet": {"uphoton": 15_000_000}, "testnet": {"uatone": 100_000_000, "uphoton": 10_000_000}}
+# treasury that pays every fee) under 60, about 9 days of fees at the December 2026 pace (it was 15, 2 days' notice:
+# audit 2026-12-06); on testnet the same account is the faucet: under 100 ATONE or 10 PHOTON
+LOW = {"mainnet": {"uphoton": 60_000_000}, "testnet": {"uatone": 100_000_000, "uphoton": 10_000_000}}
 def low_funds(c, photon, atone):
     """once on the way down, again every 24 hours while low, once when funded back above; a marker row per denom"""
     now, have = int(time.time()), {"uphoton": photon, "uatone": atone}
