@@ -2181,6 +2181,9 @@ rememberGridH();
    once the best destination is not a constant. */
 (function(){
   var E = function(id){ return document.getElementById(id); };
+  /* a sign button stays off while its transaction is out: a redraw (live data, a typed amount) cannot re-arm it, and a
+     second Enter or Space on the focused button does nothing (audit 2026-12-06) */
+  var inFlight = function(b){ return !!(b && b.classList.contains("busy")); };
   var amt = E("amt"), out = E("dstrat");
   if(!amt || !out) return;
   /* the picker is rebuilt on every draw; a live tick redraws the plan too */
@@ -2799,6 +2802,7 @@ rememberGridH();
      chain confirms the transaction, then answers green or red; the card closes on green */
   if(txpop) txpop.__onclose = function(){ TXAP = false; TXSNAP = null; };   /* a declined or abandoned card leaves nothing behind (audit 2026-10-13: the grant carried over into a later manual Redelegate) */
   if(txsign) txsign.addEventListener("click", function(){
+    if(inFlight(txsign)) return;
     var msgs = TXSNAP || txAll(); if(!msgs.length || !window.__TX || !window.__WALLET) return;
     txsign.disabled = true; txsign.classList.add("busy");
     var n = window.__notify(), ap = TXAP;
@@ -2891,7 +2895,7 @@ rememberGridH();
     if(hint){ hint.className = "unhint" + (over ? " bad" : ""); hint.textContent = over ? "" : (r ? "of " + exact(r.x) + " on " + r.m : ""); }   /* over what sits there: the box turns red, no words */
     /* in Pro the hint is the count, as Redelegate's "2 selected" */
     if(hint && DOCK && DOCK.pop === unpop){ var ns = unSelRows().length; hint.className = "wk-seln"; hint.innerHTML = ns ? '<b>' + ns + '</b>selected' : ''; }
-    if(go) go.disabled = !ok || !window.__WALLET;
+    if(go) go.disabled = inFlight(go) || !ok || !window.__WALLET;
     if(sm) sm.innerHTML = ok ? fmt(u) + " ATONE<br>from " + att(r.m) : "";
     var until = new Date(Date.now() + 21 * 86400000);
 
@@ -2932,6 +2936,7 @@ rememberGridH();
   var uncancel = E("uncancel"); if(uncancel) uncancel.addEventListener("click", function(){ window.__closeCard(unpop); });
   var unsign = E("unsign");
   if(unsign) unsign.addEventListener("click", function(){
+    if(inFlight(unsign)) return;
     var msgs = unMsgs(); if(!msgs.length || !window.__TX || !window.__WALLET) return;
     unsign.disabled = true; unsign.classList.add("busy");
     var n = window.__notify();
@@ -3016,7 +3021,7 @@ rememberGridH();
     Array.prototype.forEach.call(el.querySelectorAll("input"), function(c){
       c.addEventListener("change", function(){ if(c.checked) CUSEL[c.value] = 1; else delete CUSEL[c.value]; cuDraw(); }); });
     var sm = E("cusum"); if(sm) sm.innerHTML = n ? exact(tot, 6) + " ATONE<br>from " + n + " unstaking" + (n === 1 ? "" : "s") : "";
-    var go = E("cusign"); if(go) go.disabled = !n || !window.__WALLET;
+    var go = E("cusign"); if(go) go.disabled = inFlight(go) || !n || !window.__WALLET;
     var st = E("custep"); st.textContent = ""; st.className = "txstep";
     feeSoon("cu", E("cufee"), n ? cuMsgs : null);
   }
@@ -3030,6 +3035,7 @@ rememberGridH();
   var dunb = E("dunb"); if(dunb) dunb.addEventListener("click", function(ev){ var b = ev.target.closest && ev.target.closest(".unbx"); if(b) window.__cancelUnb(+b.dataset.u); });
   var cusign = E("cusign");
   if(cusign) cusign.addEventListener("click", function(){
+    if(inFlight(cusign)) return;
     var msgs = cuMsgs(); if(!msgs.length || !window.__TX || !window.__WALLET) return;
     cusign.disabled = true; cusign.classList.add("busy");
     var n = window.__notify();
@@ -3082,7 +3088,7 @@ rememberGridH();
         else if(c.checked) CLSEL[c.value] = 1; else delete CLSEL[c.value];
         clDraw(); }); });
     var sm = E("clsum"); if(sm) sm.innerHTML = n ? exact(tot, 6) + " ATONE<br>from " + n + " validator" + (n === 1 ? "" : "s") : "";
-    var go = E("clsign"); if(go) go.disabled = !n || !window.__WALLET;
+    var go = E("clsign"); if(go) go.disabled = inFlight(go) || !n || !window.__WALLET;
     var st = E("clstep"); st.textContent = ""; st.className = "txstep";
     feeSoon("cl", E("clfee"), n ? clMsgs : null);
     proBrk();
@@ -3104,6 +3110,7 @@ rememberGridH();
     rewt.addEventListener("keydown", function(e){ if(e.key === "Enter" || e.key === " "){ e.preventDefault(); window.__claim(); } }); }
   var clsign = E("clsign");
   if(clsign) clsign.addEventListener("click", function(){
+    if(inFlight(clsign)) return;
     var msgs = clMsgs(); if(!msgs.length || !window.__TX || !window.__WALLET) return;
     clsign.disabled = true; clsign.classList.add("busy");
     var n = window.__notify();
@@ -3148,7 +3155,7 @@ rememberGridH();
     var sm = E("mtsum"); if(sm) sm.innerHTML = ok ? fmt(u) + " ATONE<br>to \u2248 " + fmt(Math.floor(u * MT.rate)) + " PHOTON" : "";
     var lk = E("mtlock"); if(lk) lk.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden=true><path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg>' +
       '<span>Minting <b>burns</b> the ATONE for good; PHOTON cannot be turned back into ATONE. The chain sets the rate, and it falls as more PHOTON is minted.</span>';
-    var go = E("mtsign"); if(go) go.disabled = !ok || !window.__WALLET;
+    var go = E("mtsign"); if(go) go.disabled = inFlight(go) || !ok || !window.__WALLET;
     var st = E("mtstep"); if(st){ st.textContent = ""; st.className = "txstep"; }
     mtFeeSoon(E("mtfee"), ok);
   }
@@ -3164,6 +3171,7 @@ rememberGridH();
   var mtmax = E("mtmax"); if(mtmax) mtmax.addEventListener("click", function(){ if(!(mtMax() > 0)) return; E("mtamt").value = exact(mtMax()); mtState(); });
   var mtsign = E("mtsign");
   if(mtsign) mtsign.addEventListener("click", function(){
+    if(inFlight(mtsign)) return;
     var msgs = mtMsgs(), u = mtAmount(); if(!msgs.length || !window.__TX || !window.__WALLET || !(MT.rate > 0)) return;
     mtsign.disabled = true; mtsign.classList.add("busy");
     var n = window.__notify(), opt = window.__TX.mintFeeOpt(MT.rate); opt.burn = u;
@@ -3303,7 +3311,7 @@ rememberGridH();
     var over = P.u > bal, ok = P.u > 0 && P.n > 0 && !over && P.share > 0;
     if(fld) fld.classList.toggle("bad", !!over);
     if(hint){ hint.className = "unhint" + (over ? " bad" : ""); hint.textContent = over ? "" : (P.u > 0 && !P.n ? "Select a validator" : ""); }   /* over the balance: the box turns red, no words */
-    if(go) go.disabled = !ok || !window.__WALLET;
+    if(go) go.disabled = inFlight(go) || !ok || !window.__WALLET;
     var sb = E("stbell"); if(sb) sb.disabled = !P.n;
     var sn = E("stseln"); if(sn) sn.innerHTML = P.n ? "<b>" + P.n + "</b>selected" : "";
     /* the blended rate rides in the summary's second line */
@@ -3334,6 +3342,7 @@ rememberGridH();
   if(stpop) stpop.__onclose = function(){ feeSoon("st"); stReset(); };
   var stsign = E("stsign");
   if(stsign) stsign.addEventListener("click", function(){
+    if(inFlight(stsign)) return;
     var msgs = stMsgs(); if(!msgs.length || !window.__TX || !window.__WALLET) return;
     stsign.disabled = true; stsign.classList.add("busy");
     var n = window.__notify();
@@ -3521,14 +3530,14 @@ rememberGridH();
     var ok = !!P && P.legs.length > 0 && !need;
     var sm = E("spsum"); if(sm) sm.innerHTML = P ? fmt(P.staked) + " ATONE<br>to " + P.legs.length + " validator" + (P.legs.length === 1 ? "" : "s") + " at " + pct(P.rate) : "";
     /* "Stake", as on the Stake card: the amount is in the summary above, and a label that grew with it moved Back */
-    var go = E("spsign"); if(go){ go.disabled = !ok || !window.__WALLET; if(!go.classList.contains("busy")) go.textContent = "Stake"; }
+    var go = E("spsign"); if(go){ go.disabled = inFlight(go) || !ok || !window.__WALLET; if(!inFlight(go)) go.textContent = "Stake"; }
     var sb = E("spbell"); if(sb) sb.disabled = !(P && P.legs.length);
     var st = E("spstep"); if(st){ st.textContent = ""; st.className = "txstep"; }
     feeSoon("sp", E("spfee"), ok ? spMsgs : null);
   }
   function spPrep(u0){
     var a = E("spamt"); if(a) a.value = u0 > 0 ? exact(u0) : "";
-    SP.key = ""; var go = E("spsign"); if(go){ go.disabled = true; go.classList.remove("busy"); }
+    SP.key = ""; var go = E("spsign"); if(go) go.disabled = true;
     spSyncRange(u0 > 0 ? u0 : 0);
   }
   /* StakePilot, the stake flow outside Pro (operator, 2026-10-17): every Stake there opens it */
@@ -3553,6 +3562,7 @@ rememberGridH();
   var spmax = E("spmax"); if(spmax) spmax.addEventListener("click", function(){ if(!(spMax() > 0)) return; E("spamt").value = exact(spMax()); spSyncRange(spMax()); spState(); });
   var spsign = E("spsign");
   if(spsign) spsign.addEventListener("click", function(){
+    if(inFlight(spsign)) return;
     var msgs = spMsgs(); if(!msgs.length || !window.__TX || !window.__WALLET) return;
     spsign.disabled = true; spsign.classList.add("busy");
     var n = window.__notify();
@@ -4097,7 +4107,7 @@ rememberGridH();
     var ok = !view && !!AT.addr && signer;
     var hint = E("athint");
     if(hint){ hint.className = "unhint"; hint.textContent = !signer ? "Connect a wallet" : ""; }
-    var go = E("atgrant"); if(go) go.disabled = !ok;
+    var go = E("atgrant"); if(go) go.disabled = inFlight(go) || !ok;
     var sm = E("atsum");
     /* the header says one thing, as Restake's does: Active or Inactive (operator, 2026-09-30) */
     if(sm) sm.innerHTML = view ? '<i class="you-tag on">Active</i>' : '<i class=you-tag>Inactive</i>';
@@ -4146,7 +4156,7 @@ rememberGridH();
   var atbtn = E("atbtn");
   if(atbtn) atbtn.addEventListener("click", function(){
     if(!atpop || !window.__POS) return;
-    var go = E("atgrant"); if(go){ go.disabled = true; go.classList.remove("busy"); }
+    var go = E("atgrant"); if(go) go.disabled = true;
     AT_EDIT = false; AT_FIND = ""; var f = E("atfind"); if(f) f.value = "";
     var a = E("atcap"); if(a) a.value = "";
     if(AT.grant) atFromGrant();
@@ -4207,7 +4217,7 @@ rememberGridH();
     if(AT.grant && AT_EDIT){ AT_EDIT = false; atFromGrant(); atShow(); return; }
     POP.close(atpop); });
   function atSend(msgs, btn, memo){
-    if(!msgs.length || !window.__TX || !window.__WALLET) return;
+    if(inFlight(btn) || !msgs.length || !window.__TX || !window.__WALLET) return;
     btn.disabled = true; btn.classList.add("busy");
     var n = window.__notify();
     window.__TX.sendDirect(window.__WALLET, msgs, memo || "", function(){})
