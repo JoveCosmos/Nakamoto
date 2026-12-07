@@ -410,7 +410,16 @@ for _fn in ("tools.js", "index.js", "revoke.js", "send.js", "gather.js"):
 _css = _bare_css(open(os.path.join(_td, "tools.css")).read()).encode(); _tv["tools.css"] = hashlib.sha256(_css).hexdigest()[:10]
 _t = os.path.join(_to, ".tools.css.tmp"); open(_t, "wb").write(_css); os.chmod(_t, 0o640); os.replace(_t, os.path.join(_to, "tools.css"))
 _txv = hashlib.sha256(open(os.path.join(OUT, "tx.js"), "rb").read()).hexdigest()[:10]
-_netjson = json.dumps({"net": NETCFG}).replace("<", "\\u003c")
+# the Autopilot grantee rides in the tools' payload, read from the keeper's status at build time: the revoke scanner
+# then knows our own grants even when the status file cannot be fetched (audit 2026-12-06)
+_tcfg = dict(NETCFG)
+try:
+    _g = json.load(open(os.path.join(OUT, "pilot", "_status.json"))).get("grantee")
+    if isinstance(_g, str) and re.fullmatch(r"atone1[02-9ac-hj-np-z]{38}", _g):
+        _tcfg["grantee"] = _g
+except Exception:
+    pass
+_netjson = json.dumps({"net": _tcfg}).replace("<", "\\u003c")
 for _pg in ("index", "revoke", "send", "gather"):
     _h = _bare_html(open(os.path.join(_td, _pg + ".html")).read())
     _h = (_h.replace("{{BASE}}", NETCFG["base"]).replace("{{NETJSON}}", _netjson).replace("{{NETNAME}}", NETCFG["name"])

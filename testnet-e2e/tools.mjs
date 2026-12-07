@@ -44,10 +44,14 @@ const HELP = `window.__e2e = { wait: function(pred, ms, what){ var t0 = Date.now
     const after = await chain("/atomone/gov/v1/delegations/" + c.addr);
     note("gov:unfollow", !!d && s.code === 0 && s.mode === "LEGACY_AMINO_JSON" && s.msgs.join() === "MsgUndelegateGovernor" && !after.governor_address && sel === 1, { hash: hash.slice(0, 10), ...s, selected: sel, after: after.governor_address || null });
   } else if (WHAT === "revoke") {
-    const before = (await chain("/cosmos/authz/v1beta1/grants/granter/" + c.addr)).grants || [];
+    // grants and fee allowances alike (audit 2026-12-06): every one is listed, the risky ones come ticked
+    const allow = async () => (await chain("/cosmos/feegrant/v1beta1/issued/" + c.addr)).allowances || [];
+    const before = ((await chain("/cosmos/authz/v1beta1/grants/granter/" + c.addr)).grants || []).concat(await allow());
     const n = await ev(`window.__e2e.wait(function(){ var n = +document.getElementById("hn").textContent; return document.getElementById("stgtag").textContent !== "scanning" ? n + 1 : 0; }, 30000, "scan").then(function(n){ return n - 1; })`);
     note("revoke:scan", n === before.length, { shown: n, onchain: before.length });
     if (!before.length) return done();
+    const rows = await ev(`Array.prototype.map.call(document.querySelectorAll("#rows .row"), function(r){ var c = r.querySelector("input"); return [r.querySelector(".what .pill").textContent, r.querySelector(".what .pill").className, c.checked, c.disabled]; })`);
+    console.log("rows " + JSON.stringify(rows));
     await ev(`document.getElementById("selall").click(); "ok"`);
     const sel = await ev(`+document.getElementById("hs").textContent`);
     await ev(`window.__e2e.wait(function(){ return /PHOTON/.test(document.getElementById("fee").textContent); }, 30000, "fee")`);
@@ -55,7 +59,7 @@ const HELP = `window.__e2e = { wait: function(pred, ms, what){ var t0 = Date.now
     await ev(`document.getElementById("go").click(); "ok"`);
     const link = await ev(`window.__e2e.wait(function(){ return document.getElementById("done").hidden ? null : document.getElementById("donelink").href; }, 180000, "done")`);
     const hash = link.split("/").pop(), d = await txOf(hash);
-    const after = (await chain("/cosmos/authz/v1beta1/grants/granter/" + c.addr)).grants || [];
+    const after = ((await chain("/cosmos/authz/v1beta1/grants/granter/" + c.addr)).grants || []).concat(await allow());
     const s = d ? summary(d) : {}, want = "LEGACY_AMINO_JSON";
     note("revoke:sign", !!d && s.code === 0 && s.mode === want && after.length === 0 && sel === before.length, { hash: hash.slice(0, 10), ...s, want, selected: sel, left: after.length, fee_shown: fee });
   } else {

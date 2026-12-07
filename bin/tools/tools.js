@@ -52,12 +52,13 @@ function bechOk(a, hrp){ if(typeof a !== "string" || a.length < 14 || a.length >
 function conv(a, hrp){ var p = a.lastIndexOf("1"), d = []; for(var i = p + 1; i < a.length - 6; i++) d.push(CH.indexOf(a[i]));
   var c = pm(hrpx(hrp).concat(d, [0, 0, 0, 0, 0, 0])) ^ 1, o = hrp + "1"; for(i = 0; i < d.length; i++) o += CH[d[i]];
   for(i = 0; i < 6; i++) o += CH[(c >> (5 * (5 - i))) & 31]; return o; }
-/* ── names: validators (and their operator accounts) from the app's data, our own grantee from its status ── */
-var NAMES = {}, GOVS = {}, OURS = null, namesReady = Promise.all([
+/* ── names: validators (and their operator accounts) from the app's data; our own grantee from the page's payload (the
+   build reads it) and again from the live status, so one unread file never makes our grants a stranger's ── */
+var NAMES = {}, GOVS = {}, OURS = NET.grantee || null, namesReady = Promise.all([
   get("/atomone/gov/v1/governors?pagination.limit=500").then(function(d){ (d.governors || []).forEach(function(g){ var m = ((g.description || {}).moniker || "").trim(); if(m) GOVS[g.governor_address] = m; }); }).catch(function(){}),
   fetch(BASE + "data.json", { cache: "no-store" }).then(function(r){ return r.json(); }).then(function(d){
     (d.validators || []).concat(d.inactive || []).forEach(function(v){ if(!v.op) return; NAMES[v.op] = v.m; NAMES[conv(v.op, "atone")] = v.m; }); }).catch(function(){}),
-  fetch(BASE + "pilot/_status.json", { cache: "no-store" }).then(function(r){ return r.ok ? r.json() : null; }).then(function(s){ OURS = s && s.grantee || null; }).catch(function(){})
+  fetch(BASE + "pilot/_status.json", { cache: "no-store" }).then(function(r){ return r.ok ? r.json() : null; }).then(function(s){ if(s && s.grantee) OURS = s.grantee; }).catch(function(){})
 ]);
 function nameOf(a){ if(OURS && a === OURS) return { n: "Nakamoto", kind: "ours" }; if(NAMES[a]) return { n: NAMES[a], kind: "validator" }; return { n: a.slice(0, 10) + "…" + a.slice(-6), kind: "unknown" }; }
 function short(a){ return a.slice(0, 10) + "…" + a.slice(-6); }

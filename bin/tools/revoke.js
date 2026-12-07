@@ -1,55 +1,70 @@
-/* the revoke scanner: every grant the wallet gave (authz/grants/granter) and the governor it follows (x/gov), drawn as
-   they load, any selection revoked in one signature (N MsgRevoke, plus MsgUndelegateGovernor for the follow); a Ledger
-   takes at most PAGE per signature, so a larger selection goes in rounds */
+/* the revoke scanner: every grant the wallet gave (authz/grants/granter), every fee allowance it pays for
+   (feegrant/issued) and the governor it follows (x/gov), drawn as they load, any selection revoked in one signature
+   (MsgRevoke, MsgRevokeAllowance, MsgUndelegateGovernor for the follow); a Ledger takes at most PAGE per signature, so a
+   larger selection goes in rounds */
 (function(){
 "use strict";
 var T = window.T, E = T.E, esc = T.esc, PAGE = 15;
-var G = [], R = [], SEL = {}, stg = null, LIVE = [], FEE = { n: 0, t: 0 }, BUSY = false;
+var G = [], R = [], SEL = {}, stg = null, LIVE = [], FEE = { n: 0, t: 0 }, BUSY = false, READ = false;
 var KIND = { "/cosmos.staking.v1beta1.MsgBeginRedelegate": "redelegate", "/cosmos.staking.v1beta1.MsgDelegate": "delegate", "/cosmos.staking.v1beta1.MsgUndelegate": "undelegate",
-  "/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward": "claim rewards", "/cosmos.bank.v1beta1.MsgSend": "SEND", "/cosmos.gov.v1beta1.MsgVote": "vote", "/atomone.gov.v1.MsgVote": "vote",
+  "/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward": "claim rewards", "/cosmos.bank.v1beta1.MsgSend": "SEND", "/cosmos.bank.v1beta1.MsgMultiSend": "SEND", "/ibc.applications.transfer.v1.MsgTransfer": "IBC SEND", "/cosmos.gov.v1beta1.MsgVote": "vote", "/atomone.gov.v1.MsgVote": "vote",
   "/cosmos.distribution.v1beta1.MsgWithdrawValidatorCommission": "commission", "/cosmos.staking.v1beta1.MsgCancelUnbondingDelegation": "cancel unbonding" };
+/* what can move the wallet's tokens away, to another address or out over IBC: drawn red and ticked first */
+var RISK = { "SEND": 1, "IBC SEND": 1 };
+/* every grant is listed, whatever its type (audit 2026-12-06: an IBC TransferAuthorization was dropped, and the picture
+   then said nobody could act for the wallet); one whose message this page cannot name is shown, not ticked */
 function kind(g){ var a = g.authorization || {}, t = a["@type"] || "";
   if(/StakeAuthorization/.test(t)) return { "AUTHORIZATION_TYPE_REDELEGATE": "redelegate", "AUTHORIZATION_TYPE_DELEGATE": "delegate", "AUTHORIZATION_TYPE_UNDELEGATE": "undelegate" }[a.authorization_type] || "stake";
   if(/SendAuthorization/.test(t)) return "SEND";
+  if(/TransferAuthorization/.test(t)) return "IBC SEND";
+  if(!/GenericAuthorization/.test(t)) return t.split(".").pop() || "unknown";
   var m = a.msg || ""; return KIND[m] || m.split(".").pop().replace(/^Msg/, "").toLowerCase() || "generic"; }
 function url(g){ var a = g.authorization || {}, t = a["@type"] || "";
   if(/StakeAuthorization/.test(t)) return { "AUTHORIZATION_TYPE_REDELEGATE": "/cosmos.staking.v1beta1.MsgBeginRedelegate", "AUTHORIZATION_TYPE_DELEGATE": "/cosmos.staking.v1beta1.MsgDelegate",
     "AUTHORIZATION_TYPE_UNDELEGATE": "/cosmos.staking.v1beta1.MsgUndelegate", "AUTHORIZATION_TYPE_CANCEL_UNBONDING_DELEGATION": "/cosmos.staking.v1beta1.MsgCancelUnbondingDelegation" }[a.authorization_type];
   if(/SendAuthorization/.test(t)) return "/cosmos.bank.v1beta1.MsgSend";
-  return a.msg; }
-function expiry(g){ if(!g.expiration) return "no expiry"; var d = new Date(g.expiration), ms = d - Date.now();
+  if(/TransferAuthorization/.test(t)) return "/ibc.applications.transfer.v1.MsgTransfer";
+  return /GenericAuthorization/.test(t) && a.msg || null; }
+function expiry(at){ if(!at) return "no expiry"; var d = new Date(at), ms = d - Date.now();
   if(ms < 0) return "expired"; var days = Math.round(ms / 864e5); return days > 400 ? d.getFullYear() + "" : days + " d"; }
-function all(path){ var out = [];
+/* a fee allowance's end: Basic, Periodic (a Basic inside) or AllowedMsg (another allowance inside) */
+function allowEnd(a){ for(var k = 0; a && k < 4; k++){ if(a.expiration) return a.expiration; a = a.basic || a.allowance; } return null; }
+/* every page of a list; an answer without the list is an error, never "none" */
+function all(path, field){ var out = [];
   function page(key){ return T.get(path + "?pagination.limit=100" + (key ? "&pagination.key=" + encodeURIComponent(key) : "")).then(function(d){
-    out = out.concat(d.grants || []); var nk = d.pagination && d.pagination.next_key; return nk && out.length < 2000 ? page(nk) : out; }); }
+    if(!d || !Array.isArray(d[field])) throw new Error("could not read " + field);
+    out = out.concat(d[field]); var nk = d.pagination && d.pagination.next_key; return nk && out.length < 2000 ? page(nk) : out; }); }
   return page(null); }
 function scan(w){
-  G = []; R = []; SEL = {}; E("rows").innerHTML = ""; E("rrows").innerHTML = ""; E("stgtag").textContent = "scanning"; E("hero").classList.add("idle"); draw();
+  G = []; R = []; SEL = {}; LIVE = []; READ = false; E("rows").innerHTML = ""; E("rrows").innerHTML = ""; E("stgtag").textContent = "scanning"; E("hero").classList.add("idle"); draw();
   /* a governor's own wallet follows itself (the chain's rule, it cannot be undone): not a grant to list; its followers are
      what is given to it (operator, 2026-11-03) */
   var myGov = T.conv(w.address, "atonegov");
   var followers = T.get("/atomone/gov/v1/governors/" + myGov + "/delegations?pagination.limit=1&pagination.count_total=true")
     .then(function(d){ return d && d.pagination ? +d.pagination.total || 0 : 0; }).catch(function(){ return 0; });
-  Promise.all([T.names, all("/cosmos/authz/v1beta1/grants/granter/" + w.address), all("/cosmos/authz/v1beta1/grants/grantee/" + w.address).catch(function(){ return []; }), T.govOf(w.address), followers])
+  Promise.all([T.names, all("/cosmos/authz/v1beta1/grants/granter/" + w.address, "grants"), all("/cosmos/authz/v1beta1/grants/grantee/" + w.address, "grants").catch(function(){ return []; }), T.govOf(w.address), followers,
+      all("/cosmos/feegrant/v1beta1/issued/" + w.address, "allowances")])
     .then(function(x){ if(!T.wallet() || T.wallet().address !== w.address) return;
-      G = x[1].map(function(g, i){ var n = T.nameOf(g.grantee), k = kind(g); return { i: i, grantee: g.grantee, who: n.kind, kind: k, url: url(g), exp: expiry(g), expired: expiry(g) === "expired",
-          name: n.kind === "ours" ? (k === "redelegate" ? "Nakamoto Autopilot" : "Nakamoto Restake") : n.n }; })
-        .filter(function(g){ return g.url; });
+      G = x[1].map(function(g, i){ var n = T.nameOf(g.grantee), k = kind(g), u = url(g); return { i: i, grantee: g.grantee, who: n.kind, kind: k, url: u, fixed: !u, risk: !!RISK[k],
+          exp: expiry(g.expiration), expired: expiry(g.expiration) === "expired", name: n.kind === "ours" ? (k === "redelegate" ? "Nakamoto Autopilot" : "Nakamoto Restake") : n.n }; });
+      /* fee allowances the wallet pays for (x/feegrant): the holder spends the wallet's tokens on its own fees */
+      x[5].forEach(function(f){ var n = T.nameOf(f.grantee), end = allowEnd(f.allowance);
+        G.push({ i: G.length, grantee: f.grantee, who: n.kind, kind: "fee allowance", fee: true, exp: expiry(end), expired: expiry(end) === "expired", name: n.n }); });
       /* the governor the wallet follows votes with its stake: listed as its own kind, never pre-ticked */
       if(x[3] && x[3] !== myGov) G.push({ i: G.length, grantee: x[3], who: "governor", kind: "governor", gov: true, exp: "until unfollowed", expired: false, name: "Governor: " + T.govName(x[3]) });
       R = x[2].map(function(g){ var n = T.nameOf(g.granter); return { granter: g.granter, name: n.n, who: n.kind, kind: kind(g), exp: expiry(g) }; });
       var nf = Math.max(0, x[4] - (x[3] === myGov ? 1 : 0));
       if(x[3] === myGov || nf) R.unshift({ granter: myGov, name: nf + (nf === 1 ? " follower" : " followers") + " vote with you", who: "governor", kind: "governor", exp: "you are a governor", fl: nf });
-      G.forEach(function(g){ SEL[g.i] = g.who === "unknown" || g.expired || g.kind === "SEND"; });   /* the ones to look at first come ticked */
-      LIVE = G.map(function(g, k){ return { g: g, born: performance.now() + k * 90 }; });
+      G.forEach(function(g){ SEL[g.i] = !g.fixed && (g.who === "unknown" || g.expired || g.risk); });   /* the ones to look at first come ticked */
+      LIVE = G.map(function(g, k){ return { g: g, born: performance.now() + k * 90 }; }); READ = true;
       E("stgtag").textContent = G.length ? G.length + " grants" : "no grants";
       E("hero").classList.remove("idle"); rows(); hero(); })
     .catch(function(e){ E("stgtag").textContent = "could not read grants"; E("fee").textContent = T.why(e); });
 }
 function rows(){
-  E("rows").innerHTML = G.length ? G.map(function(g, k){ return '<label class="row' + (SEL[g.i] ? ' on' : '') + '" style="animation-delay:' + (k * 60) + 'ms"><input type=checkbox data-i=' + g.i + (SEL[g.i] ? ' checked' : '') + ' aria-label="' + esc(g.name) + ' ' + esc(g.kind) + '">' +
+  E("rows").innerHTML = G.length ? G.map(function(g, k){ return '<label class="row' + (SEL[g.i] ? ' on' : '') + '" style="animation-delay:' + (k * 60) + 'ms"><input type=checkbox data-i=' + g.i + (SEL[g.i] ? ' checked' : '') + (g.fixed ? ' disabled' : '') + ' aria-label="' + esc(g.name) + ' ' + esc(g.kind) + '">' +
     '<span class=who><b>' + esc(g.name) + (g.who === "ours" || g.who === "governor" ? '' : g.who === "unknown" ? ' <span class="pill w">unknown</span>' : ' <span class=pill>validator</span>') + '</b><small>' + esc(g.grantee) + '</small></span>' +
-    '<span class=what><span class="pill ' + (g.kind === "SEND" ? 'r' : g.kind === "redelegate" || g.kind === "delegate" ? 't' : 'v') + '">' + esc(g.kind) + '</span><span>' + esc(g.exp) + '</span></span></label>'; }).join("")
+    '<span class=what><span class="pill ' + (g.risk ? 'r' : g.kind === "redelegate" || g.kind === "delegate" ? 't' : 'v') + '">' + esc(g.kind) + '</span><span>' + esc(g.exp) + '</span></span></label>'; }).join("")
     : '<div class=empty>no permissions given</div>';
   E("rrows").innerHTML = R.length ? R.map(function(g, k){ return '<div class="row ro' + (g.fl ? ' fl" role=button tabindex=0 data-fl="' + esc(g.granter) + '" title="See who follows you"' : '"') + ' style="animation-delay:' + (k * 60) + 'ms"><span class=who><b>' + esc(g.name) + '</b><small>' + esc(g.granter) + '</small></span><span class=what><span class="pill v">' + esc(g.kind) + '</span><span>' + esc(g.exp) + '</span></span></div>'; }).join("")
     : '<div class=empty>none</div>';
@@ -60,7 +75,7 @@ function hero(){
   /* the live count where the selection buttons were (operator, 2026-11-03) */
   E("selnote").innerHTML = s ? '<b>' + s + '</b> selected' + (s > PAGE ? ', ' + Math.ceil(s / PAGE) + ' signatures' : '') : '';   /* only once something is ticked */
   E("go").disabled = !s || BUSY; E("go").textContent = s ? "Revoke " + s : "Revoke";
-  E("selall").disabled = !n || s === n; E("selnone").disabled = !s;
+  var m = G.filter(function(g){ return !g.fixed; }).length; E("selall").disabled = !m || s === m; E("selnone").disabled = !s;
   fee();
 }
 function fee(){
@@ -72,12 +87,13 @@ function fee(){
     .catch(function(e){ if(n !== FEE.n) return; E("fee").innerHTML = '<span class=bad>' + esc(T.why(e)) + '</span>'; }); }, 350);
 }
 function msgs(list){ var a = T.wallet().address; return list.map(function(g){ return g.gov ? { type: "atomone/v1/MsgUndelegateGovernor", value: { delegator_address: a } }
+  : g.fee ? { type: "cosmos-sdk/MsgRevokeAllowance", value: { granter: a, grantee: g.grantee } }
   : { type: "cosmos-sdk/MsgRevoke", value: { granter: a, grantee: g.grantee, msg_type_url: g.url } }; }); }
 E("rows").addEventListener("change", function(ev){ var c = ev.target; if(!c.matches("input[data-i]")) return; SEL[+c.dataset.i] = c.checked; c.closest(".row").classList.toggle("on", c.checked); hero(); });
-E("selall").addEventListener("click", function(){ G.forEach(function(g){ SEL[g.i] = true; }); rows(); hero(); });
+E("selall").addEventListener("click", function(){ G.forEach(function(g){ SEL[g.i] = !g.fixed; }); rows(); hero(); });
 E("selnone").addEventListener("click", function(){ G.forEach(function(g){ SEL[g.i] = false; }); rows(); hero(); });
 E("go").addEventListener("click", function(){
-  var s = G.filter(function(g){ return SEL[g.i]; }); if(!s.length || BUSY) return;
+  var s = G.filter(function(g){ return SEL[g.i] && !g.fixed; }); if(!s.length || BUSY) return;
   BUSY = true; E("go").disabled = true; var done = [], hashes = [];
   (function round(){
     var batch = s.slice(done.length, done.length + PAGE), k = Math.floor(done.length / PAGE) + 1, of = Math.ceil(s.length / PAGE);
@@ -126,6 +142,7 @@ stg = T.stage(E("cv"), function(c, w, h, t){
       c.beginPath(); c.moveTo(cx, cy); c.lineTo(cx + Math.cos(a0) * RX, cy + Math.sin(a0) * RY); c.stroke(); }
     c.globalAlpha = 1;
   } else if(!LIVE.length){
+    if(!READ) return;   /* a scan that failed says so in its tag; the shield is only for a wallet read in full */
     /* nothing granted: a shield with a tick */
     var S = Math.min(w, h) * .16; c.strokeStyle = teal; c.lineWidth = 2.4; c.lineJoin = "round";
     c.beginPath(); c.moveTo(cx, cy - S); c.lineTo(cx + S * .8, cy - S * .62); c.lineTo(cx + S * .8, cy + S * .05);

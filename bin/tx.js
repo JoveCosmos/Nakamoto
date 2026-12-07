@@ -90,6 +90,9 @@ function msgBytes(m){
   if(m.type === "cosmos-sdk/MsgRevoke")
     return any("/cosmos.authz.v1beta1.MsgRevoke", cat(
       strField(1, m.value.granter), strField(2, m.value.grantee), strField(3, m.value.msg_type_url)));
+  /* x/feegrant: a fee allowance the wallet gave, withdrawn (the revoke scanner); MsgRevokeAllowance{granter(1), grantee(2)} */
+  if(m.type === "cosmos-sdk/MsgRevokeAllowance")
+    return any("/cosmos.feegrant.v1beta1.MsgRevokeAllowance", cat(strField(1, m.value.granter), strField(2, m.value.grantee)));
   if(m.type === "cosmos-sdk/MsgExec"){
     var inner = []; (m.value.msgs || []).forEach(function(x){ inner = inner.concat(bytesField(2, msgBytes(x))); });
     return any("/cosmos.authz.v1beta1.MsgExec", cat(strField(1, m.value.grantee), inner));

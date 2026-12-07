@@ -17,6 +17,8 @@
 //   node e2e.mjs keyfile <path>         a new throwaway wallet: words to <path> (0600, never printed), address printed
 //   node e2e.mjs send <to> <uatone> <uphoton>   from the test wallet (funds the throwaway wallets of the wallet-path runs)
 //   node e2e.mjs propose <title>        a text proposal from the test wallet with the full 10 ATONE deposit (voting tests)
+//   node e2e.mjs grant-risky <a> <b>    what the revoke scanner must catch (audit 2026-12-06): an IBC TransferAuthorization
+//                                       and a fee allowance to <a>, a GenericAuthorization for MsgTransfer to <b>
 import fs from "node:fs";
 import { DirectSecp256k1HdWallet } from "@cosmjs/proto-signing";
 import { Secp256k1HdWallet as AminoWallet } from "@cosmjs/amino";
@@ -24,6 +26,9 @@ import { SigningStargateClient, GasPrice } from "@cosmjs/stargate";
 import { MsgGrant, MsgRevoke } from "cosmjs-types/cosmos/authz/v1beta1/tx";
 import { GenericAuthorization } from "cosmjs-types/cosmos/authz/v1beta1/authz";
 import { StakeAuthorization, AuthorizationType } from "cosmjs-types/cosmos/staking/v1beta1/authz";
+import { TransferAuthorization } from "cosmjs-types/ibc/applications/transfer/v1/authz";
+import { MsgGrantAllowance } from "cosmjs-types/cosmos/feegrant/v1beta1/tx";
+import { BasicAllowance } from "cosmjs-types/cosmos/feegrant/v1beta1/feegrant";
 const RPC = "https://atomone-testnet-rpc.gatadao.com", CHAIN = "atomone-testnet-1", GRANTEE = "atone10aacrd04k78vlku3n4wwdqh0kmp7zjvhvy2yez";
 const KEY = new URL("./test.key", import.meta.url).pathname;
 const [cmd, ...a] = process.argv.slice(2);
@@ -85,6 +90,18 @@ if (cmd === "login") {
     body: JSON.stringify({ address: acc.address, pubkey: s.signature.pub_key.value, signature: s.signature.signature, text: ch.text }) });
   const ck = (r.headers.get("set-cookie") || "").split(";")[0];
   console.log(r.status, JSON.stringify(await r.json())); fs.writeFileSync(new URL("./admin.cookie", import.meta.url).pathname, ck, { mode: 0o600 }); process.exit(r.ok ? 0 : 1);
+}
+if (cmd === "grant-risky") {
+  const { c, me } = await cl(testWords());
+  const end = { seconds: BigInt(Math.floor(Date.now() / 1000) + 7 * 86400), nanos: 0 };
+  const xfer = { typeUrl: "/ibc.applications.transfer.v1.TransferAuthorization", value: TransferAuthorization.encode(TransferAuthorization.fromPartial({
+    allocations: [{ sourcePort: "transfer", sourceChannel: "channel-0", spendLimit: [{ denom: "uatone", amount: "1000000" }] }] })).finish() };
+  const gen = { typeUrl: "/cosmos.authz.v1beta1.GenericAuthorization", value: GenericAuthorization.encode(GenericAuthorization.fromPartial({ msg: "/ibc.applications.transfer.v1.MsgTransfer" })).finish() };
+  const fee = { typeUrl: "/cosmos.feegrant.v1beta1.BasicAllowance", value: BasicAllowance.encode(BasicAllowance.fromPartial({ spendLimit: [{ denom: "uphoton", amount: "1000000" }], expiration: end })).finish() };
+  done(await c.signAndBroadcast(me, [
+    { typeUrl: "/cosmos.authz.v1beta1.MsgGrant", value: MsgGrant.fromPartial({ granter: me, grantee: a[0], grant: { authorization: xfer, expiration: end } }) },
+    { typeUrl: "/cosmos.authz.v1beta1.MsgGrant", value: MsgGrant.fromPartial({ granter: me, grantee: a[1], grant: { authorization: gen, expiration: end } }) },
+    { typeUrl: "/cosmos.feegrant.v1beta1.MsgGrantAllowance", value: MsgGrantAllowance.fromPartial({ granter: me, grantee: a[0], allowance: fee }) }], "auto", ""));
 }
 if (cmd === "keyfile") {
   if (!a[0] || fs.existsSync(a[0])) throw new Error("give a new file path");
