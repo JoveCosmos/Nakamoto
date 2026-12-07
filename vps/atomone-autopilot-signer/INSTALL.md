@@ -15,7 +15,10 @@ unjailed validator ranked n-3 or higher; at most `MAX_MOVES_DAY` redelegations a
 delegator in any 24 hours, every broadcast counted whatever its code (kept in the StateDirectory's day.json, so a restart keeps it);
 the treasury's day (operator, 2026-12-07): once the fees of everything broadcast in the last 24 hours, all delegators
 together, are over `ATOMONE_FEE_DAY_MAX` (default 20 PHOTON), nothing more is signed until they drop back under it
-(400 "treasury fee limit ...; opens <time>", kept in the StateDirectory's fees.json, so a restart keeps it);
+(400 "treasury fee limit ...; opens <time>", kept in the StateDirectory's fees.json, so a restart keeps it; a fees.json
+that exists but cannot be read counts the day as full: the bad file is kept as fees.json.bad-<ms> and signing opens
+by itself 24 hours later, or at once when fees.json is deleted and the signer restarted; both day.json and fees.json
+need the unit's StateDirectory, without one they live in memory and a restart clears them);
 every grant the request needs (REDELEGATE for a move; the reward claim and DELEGATE for a restake) read
 from the chain first, refused (409) when missing or ending within an hour; the secret checked first, then
 30 authenticated requests a minute (429): an unauthenticated call is 401 and spends nothing (red team
@@ -94,7 +97,7 @@ logs every refusal as `exec granter=... refused: <why>` / `restake granter=... r
 the `.prev` copy once a 00:00 or 12:00 UTC run has gone through.
 
 Environment (`signer.env`, all optional except on the testnet box): `BIND`, `PORT`, `ATOMONE_RPC`,
-`CHAIN_ID` (default `atomone-1`), `ATOMONE_GAS_PRICE` (default `0.25uphoton`, paid only when the chain's live x/dynamicfee price cannot be read; otherwise the live price times `ATOMONE_GAS_HEADROOM`, default 1.25, capped at `ATOMONE_GAS_PRICE_CAP`), `MAX_MOVES` (default 60, messages in one request: one transaction, about 20M gas of the block's 100M), `MAX_MOVES_DAY` (default 60, per delegator in any 24 hours; keep it at the keeper's 60), `ATOMONE_MAX_GAS` (default 30000000: 60 moves at ~334k gas each, times the 1.25 margin), `ATOMONE_FEE_DAY_MAX` (default 20000000 uphoton, all fees in any 24 hours; keep it at the keeper's TREASURY_DAY).
+`CHAIN_ID` (default `atomone-1`), `ATOMONE_GAS_PRICE` (default `0.25uphoton`, paid only when the chain's live x/dynamicfee price cannot be read; otherwise the live price times `ATOMONE_GAS_HEADROOM`, default 1.25, capped at `ATOMONE_GAS_PRICE_CAP`), `MAX_MOVES` (default 60, messages in one request: one transaction, about 20M gas of the block's 100M), `MAX_MOVES_DAY` (default 60, per delegator in any 24 hours; keep it at the keeper's 60), `ATOMONE_MAX_GAS` (default 30000000: 60 moves at ~334k gas each, times the 1.25 margin), `ATOMONE_FEE_DAY_MAX` (default 20000000 uphoton, all fees in any 24 hours; keep it at the keeper's TREASURY_DAY; a value that is not a number above zero stops the signer at start, exit 78).
 Rotate the secret: re-run step 3's first line, restart, update the app box.
 Retire it: `systemctl disable --now atomone-autopilot-signer`; every grant to its address goes inert.
 

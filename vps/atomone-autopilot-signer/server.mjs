@@ -74,6 +74,12 @@ const GAS_MARGIN = 1.25;
 // all delegators together. The transaction that crosses the line has gone, so a day can end up to one transaction
 // over; keeper.py TREASURY_DAY holds at the same line first, this is the line no bug there can pass
 const FEE_DAY_MAX = +(process.env.ATOMONE_FEE_DAY_MAX || 20_000_000);   // uphoton: 20 PHOTON in any 24 hours
+if (!Number.isFinite(FEE_DAY_MAX) || FEE_DAY_MAX <= 0) {
+  // (ops review 2026-12-07) the line meant to hold when everything else is wrong: a value that is not a number would
+  // switch it off without a word (spent > NaN is never true), so the signer does not start
+  console.error("autopilot-signer: ATOMONE_FEE_DAY_MAX must be a number of uphoton above zero, not " + JSON.stringify(process.env.ATOMONE_FEE_DAY_MAX));
+  process.exit(78);
+}
 const TIMEOUT_BLOCKS = 100;                                       // a tx not in a block by then can never land
 const REDEL_URL = "/cosmos.staking.v1beta1.MsgBeginRedelegate", DELEG_URL = "/cosmos.staking.v1beta1.MsgDelegate",
   WDRAW_URL = "/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward";
@@ -232,19 +238,27 @@ function feeOpens(log, now) {   // when the window is back under FEE_DAY_MAX
   for (const [t, f] of log) { if (left <= FEE_DAY_MAX) break; left -= f; at = t + DAY_MS; }
   return at;
 }
-function feeRecord(log, uphoton, now) {
-  log.push([now, uphoton]);
+function feeWrite(log, now) {
   if (!FEE_FILE) return;
   try { fs.writeFileSync(FEE_FILE + ".tmp", JSON.stringify(log.filter(x => x[0] > now - DAY_MS)), { mode: 0o600 }); fs.renameSync(FEE_FILE + ".tmp", FEE_FILE); }
   catch (e) { console.error("autopilot-signer: could not keep the fee log: " + e.message); }
 }
+function feeRecord(log, uphoton, now) { log.push([now, uphoton]); feeWrite(log, now); }
 function feeLoad(log, now) {
-  if (!FEE_FILE) { console.log("autopilot-signer: no StateDirectory - the treasury's day is kept in memory only"); return; }
-  let d = [];
+  if (!FEE_FILE) { console.log("autopilot-signer: no StateDirectory - the treasury's day is kept in memory only, a restart clears it"); return; }
+  let d = null;
   try { d = JSON.parse(fs.readFileSync(FEE_FILE, "utf8")); }
-  catch (e) { if (e.code !== "ENOENT") console.error("autopilot-signer: fee log unreadable, starting empty: " + e.message); return; }
-  for (const x of Array.isArray(d) ? d : [])
-    if (Array.isArray(x) && Number.isFinite(x[0]) && Number.isFinite(x[1]) && x[1] >= 0 && x[0] > now - DAY_MS && x[0] <= now + 60_000) log.push([x[0], x[1]]);
+  catch (e) { if (e.code === "ENOENT") return; console.error("autopilot-signer: fee log unreadable: " + e.message); }
+  if (!Array.isArray(d) || !d.every(x => Array.isArray(x) && Number.isFinite(x[0]) && Number.isFinite(x[1]) && x[1] >= 0)) {
+    // (ops review 2026-12-07) fail closed: the file is the signer's only memory of the treasury's day, so one that cannot
+    // be read counts as the whole line spent now. The bad file is kept aside and the full day written in its place, so a
+    // restart does not push the opening later; it opens by itself in 24 hours, or at once when fees.json is deleted
+    try { fs.renameSync(FEE_FILE, FEE_FILE + ".bad-" + now); } catch (e) { console.error("autopilot-signer: could not set the bad fee log aside: " + e.message); }
+    log.push([now, FEE_DAY_MAX + 1]); feeWrite(log, now);
+    console.error(`autopilot-signer: the treasury's day counts as full until ${new Date(now + DAY_MS).toISOString()} (delete ${FEE_FILE} and restart to open it sooner)`);
+    return;
+  }
+  for (const x of d) if (x[0] > now - DAY_MS) log.push([Math.min(x[0], now), x[1]]);   // one from the future (the clock went back) counts from now
   log.sort((a, b) => a[0] - b[0]);
   console.log(`autopilot-signer: fee log read, ${(feeHeld(log, now) / 1e6).toFixed(4)} PHOTON in the last 24 hours (at most ${FEE_DAY_MAX / 1e6})`);
 }
