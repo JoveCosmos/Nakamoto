@@ -19,6 +19,32 @@ try:
 except Exception:
     pass
 FORMATS = ["JPEG", "PNG", "WEBP", "GIF"]
+# (audit 2026-12-06) the third fence: this process may write only inside CACHE. It runs inside the build, whose sandbox
+# can write the whole web root (app.js, tx.js) and state/, so a decoder bug turned into code execution here could
+# otherwise leave a script on the signing page. Landlock (no privilege needed) leaves reads and the network alone and
+# refuses every write, create, rename or delete outside the directory. Without it nothing is fetched or decoded: a
+# missing avatar is cosmetic, a writable web root is not
+def fence(root):
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True); sc = libc.syscall; sc.restype = ctypes.c_long
+    abi = sc(444, None, ctypes.c_size_t(0), ctypes.c_uint32(1))            # landlock_create_ruleset(.., VERSION)
+    if abi < 1: raise OSError(ctypes.get_errno(), "landlock unavailable")
+    w = (1 << 1) | sum(1 << b for b in range(4, 13))                       # WRITE_FILE, REMOVE_DIR/FILE, MAKE_*
+    if abi >= 2: w |= 1 << 13                                              # REFER (rename or link across dirs)
+    if abi >= 3: w |= 1 << 14                                              # TRUNCATE
+    class Attr(ctypes.Structure): _fields_ = [("fs", ctypes.c_uint64)]
+    class Beneath(ctypes.Structure): _pack_ = 1; _fields_ = [("allowed", ctypes.c_uint64), ("fd", ctypes.c_int32)]
+    attr = Attr(w)
+    rs = sc(444, ctypes.byref(attr), ctypes.c_size_t(ctypes.sizeof(attr)), ctypes.c_uint32(0))
+    if rs < 0: raise OSError(ctypes.get_errno(), "landlock ruleset")
+    fd = os.open(root, os.O_PATH | os.O_DIRECTORY)
+    try:
+        rule = Beneath(w, fd)
+        if sc(445, ctypes.c_int(rs), ctypes.c_int(1), ctypes.byref(rule), ctypes.c_uint32(0)) < 0: raise OSError(ctypes.get_errno(), "landlock rule")
+        if libc.prctl(38, 1, 0, 0, 0) < 0: raise OSError(ctypes.get_errno(), "no_new_privs")     # PR_SET_NO_NEW_PRIVS
+        if sc(446, ctypes.c_int(rs), ctypes.c_uint32(0)) < 0: raise OSError(ctypes.get_errno(), "landlock restrict")
+    finally:
+        os.close(fd); os.close(rs)
 import urllib.parse
 # a Keybase username or a 16-hex PGP key suffix - nothing that can traverse
 SAFE_ID = re.compile(r"[A-Za-z0-9_.-]{1,32}")
@@ -121,6 +147,9 @@ def download(idx):
 
 if __name__ == "__main__":
     os.makedirs(CACHE, exist_ok=True)
+    try: fence(CACHE)
+    except Exception as e:
+        print("avatars: no write fence (%s): nothing fetched or decoded" % e, file=sys.stderr); sys.exit(3)
     ids = [l.strip() for l in sys.stdin if l.strip()]
     idx = resolve(ids, load())
     json.dump(idx, open(INDEX, "w"))

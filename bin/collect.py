@@ -948,8 +948,9 @@ except Exception as e:
     print(f"atomone-app: governor identities skipped ({e})", file=sys.stderr)
 try:
     ids = "\n".join([_ident(v["id"]) for v in V if _ident(v["id"])] + GOV_IDS)
-    subprocess.run(["python3", os.path.join(os.path.dirname(os.path.abspath(__file__)), "avatars.py")],
-                   input=ids, text=True, timeout=240, capture_output=True)
+    _av = subprocess.run(["python3", os.path.join(os.path.dirname(os.path.abspath(__file__)), "avatars.py")],
+                         input=ids, text=True, timeout=240, capture_output=True)
+    if _av.returncode: print(f"atomone-app: avatar refresh failed ({(_av.stderr or '').strip()[-300:]})", file=sys.stderr)
 except Exception as e:
     print(f"atomone-app: avatar refresh skipped ({e})", file=sys.stderr)
 
