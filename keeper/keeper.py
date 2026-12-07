@@ -1453,10 +1453,11 @@ def auto_apply(c, g, p, pid, dry, out, vals=None):
             k += len(part)
         else:
             moves = []
-    note = None
+    note = landed = None
     if budget is not None:
         # what landed is done; the rest waits out the fee hold (fee_hold has told ops) and is planned again from the chain
-        note = "partial: fee budget, %d of %d moves; the rest waits for the hold" % (len(p["moves"]) - len(budget), len(p["moves"]))
+        landed = p["moves"][:len(p["moves"]) - len(budget)]
+        note = "partial: fee budget, %d of %d moves; the rest waits for the hold" % (len(landed), len(p["moves"]))
         log("granter=%s %s" % (gr, note))
         moves = []
     ok = not moves
@@ -1476,7 +1477,7 @@ def auto_apply(c, g, p, pid, dry, out, vals=None):
         if not ok: f["Moved"] = "%d of %d moves" % (len(p["moves"]) - len(moves), len(p["moves"]))
     if ok:
         c.execute("DELETE FROM retry WHERE granter=?", (gr,)); c.commit()      # announced in the run summary (Discord)
-        return
+        return landed                  # a budget-stopped run: only these moved (the tick's working set takes no more)
     RUN["ap_failed"] += 1; RUN["ap_fail"].append((gr, why or kind))
     p = dict(p, moves=moves)                       # what is left is what the retry or the next run is about
     if kind == "settle":
@@ -1690,8 +1691,9 @@ def once(c, only=None, live=None, force=False):
                 pid = (rep.get("admin") or {}).get("plan_id")
             # no approval (operator, 2026-09-30): a plan is carried out in the run that makes it. Disable (the console's
             # stop) stops everything for a delegator
+            landed = None
             if due and p and p["moves"] and gr not in adm["paused"]:
-                auto_apply(c, g, p, pid, dry, rep, work)
+                landed = auto_apply(c, g, p, pid, dry, rep, work)
             elif due and p is not None and not p["moves"]:
                 c.execute("DELETE FROM retry WHERE granter=?", (gr,)); c.commit()     # nothing left to move: nothing to retry
             # the history after this run's move, so a move made now is in the report now (a grant it used up gets no later run)
@@ -1703,7 +1705,7 @@ def once(c, only=None, live=None, force=False):
                                                 "error": public_err(last[6])}
             ad_ = rep["admin"]
             if due and p is not None and (ad_.get("applied") or {}).get("at", 0) >= tick0 and (ad_.get("applied") or {}).get("ok"):
-                claim(rep.get("moves"))          # a plan made this tick; a move found on chain is in the live set already
+                claim(landed if landed is not None else rep.get("moves"))   # a plan made this tick (what landed of it); a move found on chain is in the live set already
             if rep["admin"].get("applied", {}).get("at", 0) >= int(time.time()) - TICK: acted += 1
             rep["dry"] = dry
             if hold: rep["hold"] = {"why": hold[0], "until": int(hold[1])}
