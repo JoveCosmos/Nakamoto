@@ -4022,7 +4022,7 @@ rememberGridH();
     var pos = window.__POS;
     if(!AT.addr || !pos) return [];
     /* the operator's rule (2026-09-29): no cap and no validator list - the rule picks the validators (the
-       smallest 34, never passing the one above) and the keeper runs it by itself at 00:00 and 12:00 UTC (no
+       shelf from the last slot up, never passing the one above) and the keeper runs it by itself at 00:00 and 12:00 UTC (no
        approval step since 2026-09-30). Until revoked: no end date. The chain reads a StakeAuthorization with
        neither list as "any validator". */
     var auth = stakeAuth(3);

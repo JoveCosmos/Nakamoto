@@ -595,21 +595,28 @@ def gas_price():
 # re-read when the file changes, so a validator returns on its own once it is 90 days clean ────────────────────────
 JAIL_EVER, JAIL_90 = 3, 2
 _SKIP = {"mtime": 0, "restake": set(), "all": set()}
-def _skips():
-    """from the build: the validators jailed often (above). The operator's separate no-stake list is gone (operator,
-    2026-11-04: one exclusion list, one rule); "all" stays empty for the callers. A build that cannot be read excludes nobody"""
-    path = os.path.join(os.path.dirname(REPORTS.rstrip("/")), "data.json")
+def _skips(strict=False):
+    """from the build: the validators jailed often (above), read from KEEPER_DATA, the file fresh() checks (ops review
+    2026-12-21: it was read from beside KEEPER_REPORTS, the same file in both units, but a dry run with a scratch reports
+    folder planned with nobody excluded). The operator's separate no-stake list is gone (operator, 2026-11-04: one
+    exclusion list, one rule); "all" stays empty for the callers. A build that cannot be read, or lists no validators,
+    keeps the last list read; with none read yet, strict (each tick's start) refuses the tick: nothing is ever planned
+    without the exclusions"""
     try:
-        st = os.stat(path)
+        st = os.stat(DATA)
         if st.st_mtime == _SKIP["mtime"]: return _SKIP
-        d = json.load(open(path))
+        d = json.load(open(DATA))
+        vs = d.get("validators") or []
+        if not vs: raise ValueError("the build lists no validators")
         _SKIP["all"] = set()
-        _SKIP["restake"] = _SKIP["all"] | {v["op"] for v in d.get("validators", [])
-                                           if (v.get("jail") or 0) >= JAIL_EVER or (v.get("jail90") or 0) >= JAIL_90}
+        _SKIP["restake"] = _SKIP["all"] | {v["op"] for v in vs if (v.get("jail") or 0) >= JAIL_EVER or (v.get("jail90") or 0) >= JAIL_90}
         _SKIP["mtime"] = st.st_mtime
         log("excluded (jailed often): %d" % len(_SKIP["restake"]))
     except Exception as e:
-        log("skip list unreadable, nobody skipped: %s" % e)
+        if not _SKIP["mtime"]:
+            if strict: raise RuntimeError("jailed list unreadable, nothing planned: %s" % e)
+            log("jailed list unreadable, none read yet: %s" % e)
+        else: log("jailed list unreadable, the last one kept (%d): %s" % (len(_SKIP["restake"]), e))
     return _SKIP
 def restake_skip(): return _skips()["restake"]
 def strategy_skip(): return _skips()["all"]
@@ -1638,6 +1645,7 @@ def once(c, only=None, live=None, force=False):
     wallet is skipped. only=<granter> restricts it; live overrides KEEPER_DRY for this tick; force plans now."""
     dry = DRY if live is None else (not live)
     fresh()
+    _skips(strict=True)          # never plan without the jailed list (ops review 2026-12-21)
     vals, m, eta = model()
     # the set as the chain has it now (not the 15-minute collect): anything already executed is simply there
     # no silent fallback to the collector's stakes: a tick without the live set does nothing
