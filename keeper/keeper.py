@@ -840,14 +840,15 @@ def pairs_used(reds):
 # (operator, 2026-10-01: "apply shelf rise"). Nobody passes the validator above, so no rank changes; the largest
 # top(n) never take stake. Any validator of the active set may take stake. A source may give all of the wallet's free
 # stake and fall in rank, but never below the top of the shelf it pours into (operator, 2026-10-01: "never below
-# shelf, otherwise source rank doesn't matter"); stake on the smallest bottom(n) never moves out. Nothing is offered while
+# shelf, otherwise source rank doesn't matter"). Stake on any rank may give for gain (operator, 2026-12-20: the old
+# "smallest 34% never give" was a leftover of the 2026-09-29 fill zone, never his rule; after AiB Cycle III it held back
+# real 3 to 5 point gains inside the bottom third). Nothing is offered while
 # any of the delegator's stake cools down, so the offer comes back every 21 days, when the last move's cooldown clears.
 # fixed in code, as the rest of the operator's rule: no env value can change them at launch
-# both scale with the set (2026-10-01: sized for 100, they left nothing to do on testnet's 44): the largest fifth never
-# take stake (mainnet: 20, destinations ranks 21 to 100 less the bottom guard; the signer's top()), and stake on the smallest 34% never
-# moves out (mainnet: 34). Integer arithmetic, so the page and the signer round the same way
+# it scales with the set (2026-10-01: sized for 100, it left nothing to do on testnet's 44): the largest fifth never
+# take stake (mainnet: 20, destinations ranks 21 to 100 less the bottom guard; the signer's top()). Integer arithmetic,
+# so the page and the signer round the same way
 def top(n): return n // 5
-def bottom(n): return (n * 34 + 50) // 100
 EDGE = 3            # the last 3 are left out only when the returning validators cannot be read (fill's default)
 # Autopilot pours down to the last slot of the set (operator, 2026-11-03: "all 100 qualify except jailed ones"), less one
 # slot for every validator that left the set within the unbonding period (jailed or dropped, status UNBONDING) and holds
@@ -1052,7 +1053,6 @@ def plan(g, rows, reds, vals, m, room=None, only_forced=False):
     now = sum(r["x"] * r["rate"] for r in rows) / total
     ranked = sorted(vals.values(), key=lambda v: -v["t"]); n = len(ranked)
     if not n: return None
-    bset = {v["op"] for v in ranked[max(0, n - bottom(n)):]}
     # stake on a validator the wallet excludes (jailed 3x ever or 2x in 90 days, box ticked) moves first, from any rank,
     # and needs no APR gain: the reader asked for it off them (operator, 2026-11-03). Stake already there was put there
     # by the reader; the exclusion is its own, so nothing else is forced
@@ -1066,7 +1066,7 @@ def plan(g, rows, reds, vals, m, room=None, only_forced=False):
     forced = forced | {r["op"] for r in rows if r["op"] not in vals}
     src = []
     # all the free stake may go: the floor (never below the shelf) is set in the rounds below, once the shelf is known
-    for r in sorted((r for r in rows if r["free"] > 0 and (r["op"] not in bset or r["op"] in forced)), key=lambda r: (r["op"] not in forced, -r["free"])):
+    for r in sorted((r for r in rows if r["free"] > 0), key=lambda r: (r["op"] not in forced, -r["free"])):
         if only_forced and r["op"] not in forced: continue
         if r["free"] >= MIN_MOVE: src.append({"op": r["op"], "give": int(r["free"]), "rate": r["rate"]})
     if not src: return None

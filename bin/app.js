@@ -4355,12 +4355,11 @@ rememberGridH();
      step: the smallest validator (the last EDGE left out) rises first, to STEP (300 ATONE) under the one ranked above it; then
      the two rise together, and the shelf takes the next validator up as it reaches it. Nobody passes the one above;
      the largest fifth never take stake. A source may give all the free stake and fall in rank, never below the top of
-     the shelf (operator, 2026-10-01); stake on the smallest 34% never moves out; at most MAXMOVES moves (move less rather than cut); nothing while
+     the shelf (operator, 2026-10-01); stake on any rank may give for gain (2026-12-20); at most MAXMOVES moves (move less rather than cut); nothing while
      any of the wallet's stake is cooling down. Answers null or { now, after, gain, moves, msgs:[{from,to,amt}] }. */
   var EDGE = 3, GAP = 1e6, STEP = 300e6, MAXMOVES = 60, MIN_LIFT = 0.03;   /* keeper.py EDGE, GAP, STEP, MAX_MOVES_DAY */
-  /* keeper.py top(n) and bottom(n): the largest fifth never take stake, the smallest 34% never give (20 and 34 of 100) */
+  /* keeper.py top(n): the largest fifth never take stake (20 of 100) */
   function topN(n){ return Math.floor(n / 5); }
-  function bottomN(n){ return Math.floor((n * 34 + 50) / 100); }
   /* keeper.py fill(): {op: added}; s[j] the stake as it stands, ok(j) whether rank j+1 may take any. One that may not is
      a fixed step: the shelf below it rises to STEP (300 ATONE, the room Restake stakes into) under it, then the pour
      carries on above it */
@@ -4475,7 +4474,6 @@ rememberGridH();
     var V = window.__VALS().slice().sort(function(a, b){ return b[1] - a[1]; }), n = V.length;
     if(!n) return null;
     var at = {}, i; for(i = 0; i < n; i++) at[V[i][3]] = i;
-    var bset = {}; for(i = Math.max(0, n - bottomN(n)); i < n; i++) bset[V[i][3]] = 1;
     var now = pos.rows.reduce(function(s, r){ return s + r.x * (r.inactive ? 0 : r.rate); }, 0) / pos.total;
     /* sources in the keeper's order: the most free stake first */
     /* all the free stake may go: the floor (never below the shelf) is set in the rounds, once the shelf is known */
@@ -4483,7 +4481,7 @@ rememberGridH();
     var jskL = (window.__D && window.__D.jailskip) || [], allV = window.__PLAN_MAX || (window.__atAll && window.__atAll()), forced = {}, ghosts = {};
     if(!allV) jskL.forEach(function(id){ forced[id] = 1; ghosts[id] = 1; });   /* ghosts (2026-11-11): no rung, caps nobody */
     pos.rows.forEach(function(r){ if(r.inactive || at[r.id] == null) forced[r.id] = 1; });   /* outside the set: always leaves whole (keeper.py) */
-    var src = pos.rows.filter(function(r){ return r.x - r.locked > 0 && (!bset[r.id] || forced[r.id]) && (!onlyForced || forced[r.id]); }).sort(function(a, b){ return ((forced[a.id] ? 0 : 1) - (forced[b.id] ? 0 : 1)) || ((b.x - b.locked) - (a.x - a.locked)); }).map(function(r){
+    var src = pos.rows.filter(function(r){ return r.x - r.locked > 0 && (!onlyForced || forced[r.id]); }).sort(function(a, b){ return ((forced[a.id] ? 0 : 1) - (forced[b.id] ? 0 : 1)) || ((b.x - b.locked) - (a.x - a.locked)); }).map(function(r){
       return { id: r.id, give: Math.floor(r.x - r.locked), rate: r.inactive ? 0 : r.rate };
     }).filter(function(x){ return x.give >= 1e6; });
     if(!src.length) return null;
