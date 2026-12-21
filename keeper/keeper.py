@@ -987,6 +987,16 @@ def ranks_kept(ranked, moves, forced=(), ghosts=()):
     shelf = max(v["t"] + d.get(v["op"], 0) for v in ranked if v["op"] in dsts)
     return all(v["t"] + d[v["op"]] >= shelf + GAP for v in ranked if v["op"] in srcs and v["op"] not in forced)
 
+def edge_kept(ranked, moves):
+    """the bottom guard on the plan's own result (audit 2026-12-21): with every move applied, the validators a returning
+    one would push out of the set took nothing from this plan"""
+    d = {}
+    for x in moves: d[x["src"]] = d.get(x["src"], 0) - x["amount"]; d[x["dst"]] = d.get(x["dst"], 0) + x["amount"]
+    fin = sorted(ranked, key=lambda v: -(v["t"] + d.get(v["op"], 0)))
+    e = ap_edge([int(v["t"] + d.get(v["op"], 0)) for v in fin])
+    dsts = {x["dst"] for x in moves}
+    return not e or not any(v["op"] in dsts for v in fin[len(fin) - e:])
+
 MIN_POS = 100_000_000   # no Autopilot delegation between 0 and 100 ATONE (operator, 2026-11-04)
 
 def tidy(moves, rows, ranked, forced, cands=(), used=None, ghosts=()):
@@ -1099,13 +1109,18 @@ def plan(g, rows, reds, vals, m, room=None, only_forced=False):
     if not all_vals(g["granter"], g["exp"]): skip_all = skip_all | restake_skip()       # jailed often: left out by default
     def listed(v): return (g["allow"] is None or v["op"] in g["allow"]) and v["op"] not in g["deny"] and v["op"] not in skip_all
     used = pairs_used(reds)
+    # the bottom guard (audit 2026-12-21): the slots a returning validator would take are counted on the set as it
+    # stands and held by who is in them. Counted on the stakes with every source gone, a source that fell to the
+    # bottom took the slot while giving less than all (a grant's cap, a day's room) and stayed above, and the real
+    # last validator was filled, to be pushed out of the set with the new stake on the return
+    edge_n = ap_edge([int(v["t"]) for v in ranked])
+    guard = {v["op"] for v in ranked[n - edge_n:]} if edge_n else set()
     def dst_rates(ms):
         mv_ = {}
         for x in ms: mv_[x["dst"]] = mv_.get(x["dst"], 0) + x["amount"]
         return {op: rate_after(m, vals[op]["t"], vals[op]["c"], a) for op, a in mv_.items()}
     def moves_for(srcs, amount, ok, rk):
-        add = fill(rk, stake, amount, ok, edge=ap_edge([int(stake(v["op"])) for v in rk]),
-                   ghost=lambda v: v["op"] in jghost)
+        add = fill(rk, stake, amount, ok, edge=0, ghost=lambda v: v["op"] in jghost)     # the guard is in ok()
         at = {v["op"]: i for i, v in enumerate(rk)}
         # sources fill destinations in turn, smallest validator first: at most S + D - 1 moves
         out, short, si, left = [], set(), 0, [dict(x) for x in srcs]
@@ -1133,7 +1148,7 @@ def plan(g, rows, reds, vals, m, room=None, only_forced=False):
         # the set as it stands once the sources have given: a source that falls in rank is placed where it falls
         rk = sorted(ranked, key=lambda v: -stake(v["op"]))
         # a source is never a destination of its own plan: it is a fixed step while it gives
-        def ok(v, gone=gone): return listed(v) and v["op"] not in fixed and v["op"] not in gone
+        def ok(v, gone=gone): return listed(v) and v["op"] not in fixed and v["op"] not in gone and v["op"] not in guard
         # more moves than the day allows: move less, never cut a plan (a cut would leave a hole in the shelf)
         moves, short = moves_for(src, budget, ok, rk)
         while len(moves) > room and budget > MIN_MOVE:
@@ -1165,12 +1180,14 @@ def plan(g, rows, reds, vals, m, room=None, only_forced=False):
     # a source's last piece under 1 ATONE is no move: the shelf it leaves short by less than the 1 ATONE gap keeps its order
     moves = [x for x in moves if x["amount"] >= MIN_MOVE]
     if not moves: return None
-    zone = ranked[globals()["top"](n): n - ap_edge([int(v["t"]) for v in ranked])]   # (top is a local name in the rounds above)
+    zone = ranked[globals()["top"](n): n - edge_n]   # the bottom guard's slots left out (top is a local name in the rounds above)
     cands = [v["op"] for v in reversed(zone) if listed(v) and v["op"] not in rate_src]
     moves = tidy(absorb_dust(moves, rows), rows, ranked, forced, cands, used, jghost)   # before the rank check: a remainder that would change a rank still refuses the plan
     if not moves: return None
     if not ranks_kept(ranked, moves, forced, jghost):
         log("plan refused: it would change a rank (%s)" % g.get("granter", "?")); return None
+    if not edge_kept(ranked, moves):
+        log("plan refused: it would fill a slot a returning validator takes (%s)" % g.get("granter", "?")); return None
     rate_dst = dst_rates(moves)
     for mv in moves: mv["gain"] = mv["amount"] * (rate_dst[mv["dst"]] - rate_src[mv["src"]]) / 1e6
     # the rest of the wallet (operator, 2026-10-08): stake it already has on a destination earns that destination's new,

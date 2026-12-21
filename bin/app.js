@@ -4363,11 +4363,12 @@ rememberGridH();
   /* keeper.py fill(): {op: added}; s[j] the stake as it stands, ok(j) whether rank j+1 may take any. One that may not is
      a fixed step: the shelf below it rises to STEP (300 ATONE, the room Restake stakes into) under it, then the pour
      carries on above it */
-  function shelfFill(V, s, amount, ok, ghost){
+  function shelfFill(V, s, amount, ok, ghost, edge){
     /* ghost(q) (operator, 2026-11-11): a jailed-list validator is no rung at all - it takes nothing and caps nothing;
-       the shelf below it rises to STEP under the next kept validator above, as if it were not there */
+       the shelf below it rises to STEP under the next kept validator above, as if it were not there.
+       edge: the bottom slots left out; by default counted on s (Autopilot's planner holds them in ok() instead) */
     var g = ghost || function(){ return false; };
-    var n = V.length, add = {}, left = Math.floor(amount), i = n - 1 - apEdge(s), j, TOP = topN(n);
+    var n = V.length, add = {}, left = Math.floor(amount), i = n - 1 - (edge == null ? apEdge(s) : edge), j, TOP = topN(n);
     while(i >= TOP && left >= GAP){
       if(g(i) || !ok(i)){ i--; continue; }
       var M = [i];
@@ -4432,6 +4433,16 @@ rememberGridH();
     var shelf = 0; V.forEach(function(v){ if(dsts[v[3]]) shelf = Math.max(shelf, v[1] + d[v[3]]); });
     return V.every(function(v){ return !srcs[v[3]] || forced[v[3]] || v[1] + d[v[3]] >= shelf + GAP; });
   }
+  /* keeper.py edge_kept (audit 2026-12-21): with every move applied, the validators a returning one would push out of
+     the set took nothing from this plan */
+  function edgeKept(out, V){
+    var d = {}, dsts = {}, k;
+    out.forEach(function(m){ d[m.from] = (d[m.from] || 0) - m.amt; d[m.to] = (d[m.to] || 0) + m.amt; dsts[m.to] = 1; });
+    var fin = V.map(function(v, q){ return [v[3], v[1] + (d[v[3]] || 0), q]; }).sort(function(a, b){ return (b[1] - a[1]) || (a[2] - b[2]); });
+    var e = apEdge(fin.map(function(x){ return x[1]; }));
+    for(k = fin.length - e; k < fin.length; k++) if(dsts[fin[k][0]]) return false;
+    return true;
+  }
   /* keeper.py tidy() (operator, 2026-11-04): every delegation a plan touches ends at 0 or at 100 ATONE and more */
   var MIN_POS = 100e6;
   function tidyOut(out, pos, V, at, forced, used, ghosts){
@@ -4489,10 +4500,15 @@ rememberGridH();
     var used = {}; (window.__REDS || []).forEach(function(rr){
       var k = rr.redelegation.validator_src_address + ">" + rr.redelegation.validator_dst_address;
       used[k] = (used[k] || 0) + (rr.entries || []).length; });
+    /* the bottom guard (keeper.py plan, audit 2026-12-21): the slots a returning validator would take are counted on
+       the set as it stands and held by who is in them, not on the stakes with every source gone (a source that fell
+       there took the slot and the real last validator was filled) */
+    var edgeN = apEdge(V.map(function(v){ return v[1]; })), guard = {};
+    if(edgeN) V.slice(n - edgeN).forEach(function(v){ guard[v[3]] = 1; });
     var dstRates = function(ms){ var mv = {}, r = {}; ms.forEach(function(m){ mv[m.to] = (mv[m.to] || 0) + m.amt; });
       Object.keys(mv).forEach(function(k){ var v = V[at[k]]; r[k] = window.__rateAfter(v[1], v[2], mv[k]); }); return { moved: mv, rd: r }; };
     function movesFor(srcs, amount, Vn, s, ok){
-      var add = shelfFill(Vn, s, amount, ok, function(q){ return !!ghosts[Vn[q][3]]; }), out = [], short = {}, si = 0, lf = srcs.map(function(x){ return { id: x.id, give: x.give }; });
+      var add = shelfFill(Vn, s, amount, ok, function(q){ return !!ghosts[Vn[q][3]]; }, 0), out = [], short = {}, si = 0, lf = srcs.map(function(x){ return { id: x.id, give: x.give }; });
       var an = {}; Vn.forEach(function(v, q){ an[v[3]] = q; });
       Object.keys(add).sort(function(a, b){ return an[b] - an[a]; }).forEach(function(d){
         var need = add[d];
@@ -4518,7 +4534,7 @@ rememberGridH();
         var d = (b[0][1] - (gone[b[0][3]] || 0)) - (a[0][1] - (gone[a[0][3]] || 0)); return d || a[1] - b[1]; }).map(function(x){ return x[0]; });
       var s = Vn.map(function(v){ return v[1] - (gone[v[3]] || 0); });
       var jsk = (window.__D && window.__D.jailskip) || [], all = window.__PLAN_MAX || (window.__atAll && window.__atAll());
-      var ok = function(j){ return !fixed[Vn[j][3]] && !gone[Vn[j][3]] && (all || jsk.indexOf(Vn[j][3]) < 0); };     /* any validator of the active set (operator, 2026-09-30), less the jailed-often unless unticked (2026-11-03) */
+      var ok = function(j){ return !fixed[Vn[j][3]] && !gone[Vn[j][3]] && !guard[Vn[j][3]] && (all || jsk.indexOf(Vn[j][3]) < 0); };     /* any validator of the active set (operator, 2026-09-30), less the jailed-often unless unticked (2026-11-03) */
       var r = movesFor(src, budget, Vn, s, ok);
       while(r.out.length > MAXMOVES && budget > 1e6){ budget = Math.floor(budget * 0.85); r = movesFor(src, budget, Vn, s, ok); }
       out = r.out;
@@ -4546,7 +4562,7 @@ rememberGridH();
     /* a source's last piece under 1 ATONE is no move: the shelf it leaves short by less than the 1 ATONE gap keeps its order */
     out = out.filter(function(m){ return m.amt >= 1e6; });
     out = tidyOut(out, pos, V, at, forced, used, ghosts);       /* 0 or 100 ATONE, as keeper.py tidy() */
-    if(!out.length || !ranksKept(out, V, forced, ghosts)) return null;
+    if(!out.length || !ranksKept(out, V, forced, ghosts) || !edgeKept(out, V)) return null;
     var D1 = dstRates(out), moved = D1.moved, rd = D1.rd;
     var gainU = 0; out.forEach(function(m){ gainU += m.amt * (rd[m.to] - rs[m.from]); });
     /* the rest of the wallet (operator, 2026-10-08), as keeper.py plan(): stake already on a destination earns its new,
