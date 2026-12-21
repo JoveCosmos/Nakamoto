@@ -4392,7 +4392,8 @@ rememberGridH();
   /* keeper.py ap_edge(): Autopilot pours down to the last slot, less one for every validator that left the set within
      the unbonding period and holds more than that slot - it would push the last one out on its return (2026-11-03) */
   function apEdge(s){   /* the example for no wallet or no stake keeps this guard too (operator, 2026-11-03: best case with the return guard) */
-    var b = (window.__D && window.__D.returning) || [], e = 0, k;
+    /* the largest returning against the smallest slot first: right only in that order, so sorted here (keeper.py ap_edge) */
+    var b = ((window.__D && window.__D.returning) || []).slice().sort(function(x, y){ return y - x; }), e = 0, k;
     for(k = 0; k < b.length; k++) if(e < s.length && b[k] > s[s.length - 1 - e]) e++;
     return e; }
   window.__apEdge = apEdge;

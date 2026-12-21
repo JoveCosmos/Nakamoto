@@ -914,7 +914,9 @@ def ap_edge(s, back=None):
     """s: the set's stakes, largest first. One slot more at the bottom for each returning validator that would rank above it"""
     back = RETURNING if back is None else back
     e = AP_EDGE
-    for t in back:
+    # the largest returning against the smallest slot first: the count is right only in that order, so it sorts here and
+    # no caller's order matters (ops review 2026-12-21)
+    for t in sorted(back, reverse=True):
         if e < len(s) and t > s[len(s) - 1 - e]: e += 1
     return e
 GAP = 1_000_000     # 1 ATONE between neighbours: a tie would let the chain's tie-break swap the two
