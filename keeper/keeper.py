@@ -594,36 +594,44 @@ def gas_price():
 # filtered, the reader chooses there. The counts come from the published build (collect.py reads them from our index),
 # re-read when the file changes, so a validator returns on its own once it is 90 days clean ────────────────────────
 JAIL_EVER, JAIL_90 = 3, 2
-_SKIP = {"mtime": 0, "bad": 0, "err": "", "restake": set(), "all": set()}
+_SKIP = {"mtime": 0, "bad": 0, "err": "", "berr": "", "restake": set(), "all": set()}
 def _skips(strict=False):
     """from the build: the validators jailed often (above), read from KEEPER_DATA, the file fresh() checks (ops review
     2026-12-21: it was read from beside KEEPER_REPORTS, the same file in both units, but a dry run with a scratch reports
     folder planned with nobody excluded). The operator's separate no-stake list is gone (operator, 2026-11-04: one
-    exclusion list, one rule); "all" stays empty for the callers. A build that cannot be read, or lists no validators,
-    keeps the last list read and is not parsed again until the file changes; a failure is logged once, not per call
-    (ops second look). With none read yet, strict (the top of once(), the only planning entry: plan() and
-    plan_restake() are reached from it alone) refuses the tick: nothing is ever planned without the exclusions"""
+    exclusion list, one rule); "all" stays empty for the callers. A build that cannot be read, lists no validators, or
+    lists one without its address or its two jail counts (audit 2026-12-21: a build that dropped the counts read as
+    nobody jailed) keeps the last list read and is not parsed again until the file changes; a failure is logged once,
+    not per call (ops second look). Strict (the top of once(), the only planning entry: plan() and plan_restake() are
+    reached from it alone) refuses the tick with none read yet, or when the last good build is older than FRESH_S (the
+    build comes every 15 minutes; audit 2026-12-21: bad builds kept an ever older list with one log line): nothing is
+    ever planned without current exclusions, and the loop pages ops after 10 refused ticks"""
     err = ""
     try:
         st = os.stat(DATA)
-        if st.st_mtime == _SKIP["bad"]: err = _SKIP["err"]
+        if st.st_mtime == _SKIP["bad"]: err = _SKIP["berr"]
         elif st.st_mtime != _SKIP["mtime"]:
             try:
                 d = json.load(open(DATA))
                 vs = d.get("validators") or []
                 if not vs: raise ValueError("the build lists no validators")
+                if not all(isinstance(v, dict) and v.get("op") and "jail" in v and "jail90" in v for v in vs):
+                    raise ValueError("the build lists a validator without its address or its jail counts")
                 _SKIP["all"] = set()
                 _SKIP["restake"] = _SKIP["all"] | {v["op"] for v in vs if (v.get("jail") or 0) >= JAIL_EVER or (v.get("jail90") or 0) >= JAIL_90}
                 _SKIP["mtime"], _SKIP["bad"] = st.st_mtime, 0
                 log("excluded (jailed often): %d" % len(_SKIP["restake"]))
             except Exception as e:
-                _SKIP["bad"], err = st.st_mtime, str(e)
+                _SKIP["bad"], _SKIP["berr"], err = st.st_mtime, str(e), str(e)
     except Exception as e:
         err = str(e)
     if err and err != _SKIP["err"]:
         log("jailed list unreadable, %s: %s" % ("the last one kept (%d)" % len(_SKIP["restake"]) if _SKIP["mtime"] else "none read yet", err))
     _SKIP["err"] = err
     if strict and not _SKIP["mtime"]: raise RuntimeError("jailed list unreadable, nothing planned: %s" % (err or "none read yet"))
+    if strict and time.time() - _SKIP["mtime"] > FRESH_S:
+        raise RuntimeError("jailed list stale, nothing planned: the last good build is from %s UTC (%s)"
+                           % (time.strftime("%Y-%m-%d %H:%M", time.gmtime(_SKIP["mtime"])), err or "no build since"))
     return _SKIP
 def restake_skip(): return _skips()["restake"]
 def strategy_skip(): return _skips()["all"]
