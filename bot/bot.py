@@ -147,8 +147,9 @@ def vals():
         D = json.load(open(DATA))
     except Exception as e:
         log("data.json: %s" % e); return {}
+    at = int(D.get("height") or 0)                       # the block this list was read at
     return {v["op"]: {"m": v["m"], "chex": v["chex"], "rank": v["rank"], "vid": v.get("vid"),
-                      "apr": v.get("apr"), "jail": v.get("jail", 0)}
+                      "apr": v.get("apr"), "jail": v.get("jail", 0), "at": at}
             for v in D["validators"] if v.get("op") and v.get("chex")}
 
 
@@ -822,6 +823,10 @@ def check(c, V):
                                % (md(m), format(jh, ","))))
                 out = 1
             jail_h = jh
+        # the page's data is rebuilt every 15 minutes: a list read before the jailing still names the validator, and said
+        # "back in the active set" and "signing again" minutes after it was jailed (audit 2026-12-22). Such a list says
+        # nothing about it now; the next one does
+        if v and jail_h and v["at"] <= jail_h: v = None
         # back: the page lists it again (its "jail" is a lifetime COUNT, not a state - audit 2026-10-13: the
         # return message could never fire for a validator with any past jailing; V holds only bonded, unjailed ones)
         if out and v:
