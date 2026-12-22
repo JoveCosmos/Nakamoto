@@ -1216,9 +1216,16 @@ def plan(g, rows, reds, vals, m, room=None, only_forced=False):
     if not any(mv["src"] in forced for mv in moves) and (gain < floor or lift <= MIN_GAIN_APR): return None
     # a big wallet leaving a jailed-often or inactive validator: those moves go, but the gain moves riding with them only
     # if they pay the 100 a year themselves (2026-11-19: 410 ATONE off a jailed validator plus one +11 move went as one run)
-    if not only_forced and floor > MIN_GAIN_ATONE and any(mv["src"] not in forced for mv in moves):
+    # any wallet (audit 2026-12-22): the whole plan never pays less than the forced moves alone. A step too poor for a
+    # free source is ruled out for the forced stake too, and stays so when that source is dropped, so the shelf was
+    # filled higher up the set, where it pays less: when the forced moves alone pay more, they go alone - unless they
+    # would take less stake off (a short day's room: leaving a jailed-often validator can cost yield, so moving less
+    # reads as paying more): getting off it is priority
+    if not only_forced and any(op in forced for op in rate_src):
         fo = plan(g, rows, reds, vals, m, room, only_forced=True)
-        if gain - (fo["gain"] if fo else 0) < floor: return fo
+        extra = gain - (fo["gain"] if fo else 0)
+        off = sum(mv["amount"] for mv in moves if mv["src"] in forced)
+        if (fo and extra < 0 and sum(mv["amount"] for mv in fo["moves"]) >= off - MIN_MOVE) or (extra < floor and floor > MIN_GAIN_ATONE and any(mv["src"] not in forced for mv in moves)): return fo
     return {"moves": moves, "now": now, "after": after, "total": total, "gain": gain, "lift": lift}
 
 # ── execution ──────────────────────────────────────────────────────────────

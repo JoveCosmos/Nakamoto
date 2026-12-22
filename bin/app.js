@@ -4591,9 +4591,12 @@ rememberGridH();
        moves off a jailed-often or inactive validator still go with no minimum */
     var floor = (!window.__PLAN_MAX && pos.total >= 1e10) ? 100 : 1, anyF = out.some(function(m){ return forced[m.from]; });
     if(!anyF && (gain < floor || !(lift > MIN_LIFT))) return null;
-    if(anyF && floor > 1 && !onlyForced && out.some(function(m){ return !forced[m.from]; })){
-      var fo = window.__planRank(pos, true);
-      if(gain - (fo ? fo.gain : 0) < floor) return fo; }
+    /* and the whole plan never pays less than the forced moves alone (keeper.py plan, audit 2026-12-22): when those pay
+       more they go alone, unless they would take less stake off */
+    if(!onlyForced && Object.keys(rs).some(function(id){ return forced[id]; })){
+      var fo = window.__planRank(pos, true), extra = gain - (fo ? fo.gain : 0);
+      var off = out.reduce(function(s, m){ return s + (forced[m.from] ? m.amt : 0); }, 0);
+      if((fo && extra < 0 && fo.moved >= off - 1e6) || (extra < floor && floor > 1 && out.some(function(m){ return !forced[m.from]; }))) return fo; }
     /* the moved stake alone (operator, 2026-10-01): what it earns where it sits and where it lands - the numbers
        "The same N ATONE, from a to b" and the sign card speak of */
     var mnow = out.reduce(function(s, m){ return s + m.amt * rs[m.from]; }, 0) / movedU;
