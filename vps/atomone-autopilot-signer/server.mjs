@@ -5,26 +5,28 @@
 //  2. restake: MsgExec{MsgWithdrawDelegatorReward..., MsgDelegate...} - claim the
 //     rewards and stake them all back onto the grant's allow-list. It never sends anything anywhere.
 // The chain enforces every grant's allow-list, cap and expiry. On top, before signing a
-// restake this service reads the chain itself and refuses unless the delegator's rewards
-// are paid to the delegator's own address AND what it would stake is no more
-// than the rewards pending on the validators it claims from - so it can never be used
-// to stake a delegator's own liquid ATONE, whatever the keeper asks. It cannot
-// grant. Fees are PHOTON from this account's own balance.
+// restake this service reads the chain and refuses unless the delegator's rewards are paid
+// to the delegator's own address AND what it would stake is no more than the rewards
+// pending on the validators it claims from, so the keeper cannot have it stake a
+// delegator's own liquid ATONE. It cannot grant. Fees are PHOTON from this account's own balance.
+// What it reads counts only when two nodes run by different operators say the same at the same
+// block (audit 2026-12-22): our own public RPC is on the keeper's box, the machine this signer
+// guards against, so that box alone cannot make it sign. Two operators lying together still could.
 // Its own policy, whatever the keeper asks (audit 2026-09-30): a move goes only to a bonded,
 // unjailed validator inside the keeper's window (below the largest fifth and above the bottom
 // guard, apEdge) and only out of what the delegator holds at the source; a restake stakes only
-// on a bonded, unjailed validator above the bottom guard; at most MAX_MOVES_DAY stake-moving messages per delegator a day, every broadcast
-// counted whatever its code; 30 authenticated requests a minute; every grant the request needs
+// on a bonded, unjailed validator above the bottom guard; at most MAX_MOVES_DAY stake-moving messages per delegator a day, every
+// signature counted, on disk before it is made; 30 authenticated requests a minute; every grant the request needs
 // read from the chain first and refused when missing or ending within GRANT_MIN_MS (red team
 // 2026-10-01: a grant expiring in flight fails at delivery and this account pays the fee);
 // a simulated gas ceiling and a timeout height on every transaction; and the treasury's day (operator, 2026-12-07):
-// once the fees of everything broadcast in the last 24 hours, all delegators together, are over FEE_DAY_MAX, nothing
+// once the fees of everything signed in the last 24 hours, all delegators together, are over FEE_DAY_MAX, nothing
 // more is signed until they drop back under it.
 //
 // Independent of the payout signer: a different mnemonic, secret, Linux user, unit and
 // port. Neither process can read the other's credentials.
 //
-//   GET  /whoami          -> { address }                       (secret required)
+//   GET  /whoami          -> { address, chain_id, height, nodes }   (secret required; 503 when no two nodes agree)
 //   POST /authz-exec      -> { txhash, height }                 (secret required)
 //        { granter: "atone1...", memo?: "...",
 //          moves: [ { src: "atonevaloper1...", dst: "atonevaloper1...", amount: "123456" } ] }
@@ -42,15 +44,16 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DirectSecp256k1HdWallet } from "@cosmjs/proto-signing";
-import { SigningStargateClient, GasPrice, QueryClient, calculateFee, setupAuthzExtension, setupDistributionExtension, setupSlashingExtension, setupStakingExtension } from "@cosmjs/stargate";
+import { SigningStargateClient, GasPrice, QueryClient, accountFromAny, calculateFee, setupAuthExtension, setupAuthzExtension, setupDistributionExtension, setupSlashingExtension, setupStakingExtension } from "@cosmjs/stargate";
+import { Comet1Client, Comet38Client, HttpClient } from "@cosmjs/tendermint-rpc";
 import { fromBech32, toHex } from "@cosmjs/encoding";
 import { MsgBeginRedelegate, MsgDelegate } from "cosmjs-types/cosmos/staking/v1beta1/tx";
 import { MsgWithdrawDelegatorReward } from "cosmjs-types/cosmos/distribution/v1beta1/tx";
 import { MsgExec } from "cosmjs-types/cosmos/authz/v1beta1/tx";
-import { TxBody } from "cosmjs-types/cosmos/tx/v1beta1/tx";
+import { TxBody, TxRaw } from "cosmjs-types/cosmos/tx/v1beta1/tx";
 
 const PREFIX = "atone", CHAIN_ID = process.env.CHAIN_ID || "atomone-1";   // testnet: atomone-testnet-1
-const GAS = process.env.ATOMONE_GAS_PRICE || "0.25uphoton";   // only when the chain's own price cannot be read
+const GAS = process.env.ATOMONE_GAS_PRICE || "0.25uphoton";   // the old fixed price: now only the cap's default (GAS_CAP)
 // (2026-10-09) the chain prices gas itself (x/dynamicfee, 0.01 uphoton at its floor) and every node takes that price, so a
 // fixed 0.25 paid 25 times what was needed. Each transaction now pays the live price times GAS_HEAD, room for the price
 // to rise while it waits for a block. (audit 2026-12-06) 2 became 1.25: the price sat at the 0.01 floor for every one of
@@ -58,10 +61,11 @@ const GAS = process.env.ATOMONE_GAS_PRICE || "0.25uphoton";   // only when the c
 // only refuses the transaction (the ante fails before any fee is taken) and the keeper tries again
 const GAS_HEAD = +(process.env.ATOMONE_GAS_HEADROOM || 1.25);
 // (audit 2026-10-13) the live price times the headroom is CAPPED at the old fixed price: x/dynamicfee can climb
-// 1.5x per congested block, and a runaway (or a wrong answer from a fallback RPC) must cost at most what the
+// 1.5x per congested block, and a runaway must cost at most what the
 // fixed-price days did, never the treasury. 0.25 uphoton/gas caps a 30M-gas transaction at 7.5 PHOTON.
 const GAS_CAP = +(process.env.ATOMONE_GAS_PRICE_CAP || parseFloat(GAS) || 0.25);
-const RPCS = (process.env.ATOMONE_RPC || "https://atomone-rpc.gatadao.com,https://atomone-rpc.polkachu.com").split(",").map(s => s.trim()).filter(Boolean);
+// our own node first (the first broadcast goes there), then nodes run by others: see "the nodes" below
+const RPCS = (process.env.ATOMONE_RPC || "https://atomone-rpc.gatadao.com,https://atomone-rpc.allinbits.com,https://atomone-rpc.publicnode.com").split(",").map(s => s.trim()).filter(Boolean);
 const BIND = process.env.BIND || "10.9.0.2", PORT = +(process.env.PORT || 8788);
 const MAX_MOVES = +(process.env.MAX_MOVES || 60);              // messages in one request (one transaction); 60 moves ~ 20M gas of the block's 100M
 const MAX_MOVES_DAY = +(process.env.MAX_MOVES_DAY || 60);      // per delegator in any 24 hours; MUST match keeper.py (operator, 2026-10-01)
@@ -70,7 +74,7 @@ const MAX_GAS = +(process.env.ATOMONE_MAX_GAS || 30_000_000);   // after GAS_MAR
 // 7,561 transactions used at most 1.065 times their simulation (p99.9 1.055); running out of gas is the costly
 // failure (the fee is paid and nothing happens), so the margin stays well above that
 const GAS_MARGIN = 1.25;
-// (operator, 2026-12-07) the treasury's day: the fee of every transaction this account broadcasts, whatever its code,
+// (operator, 2026-12-07) the treasury's day: the fee of every transaction this account signs, whatever becomes of it,
 // all delegators together. The transaction that crosses the line has gone, so a day can end up to one transaction
 // over; keeper.py TREASURY_DAY holds at the same line first, this is the line no bug there can pass
 const FEE_DAY_MAX = +(process.env.ATOMONE_FEE_DAY_MAX || 20_000_000);   // uphoton: 20 PHOTON in any 24 hours
@@ -81,6 +85,9 @@ if (!Number.isFinite(FEE_DAY_MAX) || FEE_DAY_MAX <= 0) {
   process.exit(78);
 }
 const TIMEOUT_BLOCKS = 100;                                       // a tx not in a block by then can never land
+// the clock of one request, all inside the 120 s keeper.py waits for an answer: a signature only within SIGN_MS of the
+// request's arrival (a slow node or a long queue: refused, nothing signed), and an answer by ANSWER_MS whatever happens
+const RPC_MS = 8_000, SIGN_MS = 45_000, LAND_MS = 60_000, ANSWER_MS = 112_000, POLL_MS = 3_000;
 const REDEL_URL = "/cosmos.staking.v1beta1.MsgBeginRedelegate", DELEG_URL = "/cosmos.staking.v1beta1.MsgDelegate",
   WDRAW_URL = "/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward";
 
@@ -107,25 +114,123 @@ function authorised(h) {
   return b.length === SECRET_B.length && crypto.timingSafeEqual(b, SECRET_B);
 }
 
-async function connectFirst(rpcs, make) {
-  let last;
-  for (const rpc of rpcs) { try { return await make(rpc); } catch (e) { last = e; console.error("autopilot-signer: rpc " + rpc + " failed: " + (e.message || e)); } }
-  throw last || new Error("no rpc");
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+const log = s => console.log("autopilot-signer: " + s), logErr = s => console.error("autopilot-signer: " + s);
+const die = why => { logErr(why); process.exit(78); };
+
+// ---- the nodes (audit 2026-12-22) ----
+// Our own public RPC is on the app box, the machine this signer guards against, so all our names together count as one
+// operator, "ours", and its word alone signs nothing: a fact counts when QUORUM operators say the same. One node down or
+// lying: the other two carry on. Two down, or two that differ with the third down: refused, nothing signed.
+// An address without a domain name, or one without https, proves nothing about who answers: it counts as ours.
+const HEIGHT_TOL = 5;   // blocks (about 30 s) two nodes may stand apart and still count as together
+const MAINNET = CHAIN_ID === "atomone-1";
+function operatorOf(url) {
+  const u = new URL(url), h = u.hostname.toLowerCase();
+  if (u.protocol !== "https:" || !/\.[a-z][a-z0-9-]*$/.test(h) || /(^|\.)(gatadao\.com|gatahub\.zone)$/.test(h)) return "ours";
+  return h.split(".").slice(-2).join(".");
 }
-let clientPromise = null;
-async function getClient() {
-  if (!clientPromise) {
-    clientPromise = (async () => {
-      const wallet = await DirectSecp256k1HdWallet.fromMnemonic(MNEMONIC, { prefix: PREFIX });
-      const [account] = await wallet.getAccounts();
-      const client = await connectFirst(RPCS, rpc => SigningStargateClient.connectWithSigner(rpc, guarded(wallet), { gasPrice: GasPrice.fromString(GAS) }));
-      const id = await client.getChainId();
-      if (id !== CHAIN_ID) throw new Error("wrong chain " + id);
-      const query = QueryClient.withExtensions(client.forceGetCometClient(), setupAuthzExtension, setupDistributionExtension, setupSlashingExtension, setupStakingExtension);
-      return { client, sender: account.address, query };
-    })().catch(e => { clientPromise = null; throw e; });
+let NODES = [];
+try { NODES = RPCS.map(url => ({ url, host: new URL(url).host, op: operatorOf(url), comet: null })); }
+catch { die("ATOMONE_RPC holds something that is not an address: " + RPCS.join(", ")); }
+const OPERATORS = new Set(NODES.map(n => n.op)), INDEPENDENT = [...OPERATORS].filter(o => o !== "ours");
+if (!NODES.length || (MAINNET && INDEPENDENT.length < 2)) {
+  die(`ATOMONE_RPC needs at least two https nodes run by two different operators other than us, it has ${INDEPENDENT.length}`
+    + ` (${INDEPENDENT.join(", ") || "none"}). Add them to the ATOMONE_RPC line of signer.env. Not starting.`);
+}
+// a testnet key moves nothing of value: there one node is enough when only one is listed
+const QUORUM = MAINNET ? 2 : Math.min(2, OPERATORS.size);
+// the count of every signature has to be on disk before it is made (see keep), so mainnet does not run without a place for it
+if (MAINNET && !process.env.STATE_DIRECTORY) die("no StateDirectory: the day's counts could not be kept across a restart. Not starting.");
+
+let WALLET, SENDER, OFFLINE;
+try {
+  WALLET = await DirectSecp256k1HdWallet.fromMnemonic(MNEMONIC, { prefix: PREFIX });
+  SENDER = (await WALLET.getAccounts())[0].address;
+  OFFLINE = await SigningStargateClient.offline(guarded(WALLET));   // signs only: it is told the sequence and never asks a node
+} catch { die("the mnemonic credential does not make a wallet"); }
+
+// the chain's own error, and any error a node gave itself, as opposed to no answer at all
+const chainSaid = e => /^Query failed with \(/.test(String(e?.message || e)), answered = e => /^(Query failed|\{|Bad status)/.test(String(e?.message || e));
+const reason = e => String(e?.cause?.code || e?.message || e).slice(0, 160);
+async function ask(n, fn) {
+  try {
+    if (!n.comet) {
+      const rpc = new HttpClient(n.url, RPC_MS), c = Comet38Client.create(rpc), { nodeInfo } = await c.status();
+      if (nodeInfo.network !== CHAIN_ID) throw new Error("wrong chain " + nodeInfo.network);
+      n.comet = nodeInfo.version.startsWith("1.") ? Comet1Client.create(rpc) : c;
+    }
+    return await fn(n.comet);
+  } catch (e) { if (!answered(e)) n.comet = null; throw e; }   // no answer: met afresh next time
+}
+// where each node stands: { op, height, host } or { op, why, host }. Once two operators stand together the rest get
+// 300 ms, unless every answer is wanted (the line at start)
+async function askHeights(every = false) {
+  const seen = [];
+  await new Promise(done => {
+    let left = NODES.length;
+    for (const n of NODES) ask(n, c => c.abciInfo())
+      .then(r => { seen.push({ op: n.op, host: n.host, height: r.lastBlockHeight || 0 }); if (!every && commonHeight(seen, QUORUM)) setTimeout(done, 300); },
+        e => { seen.push({ op: n.op, host: n.host, why: reason(e) }); })
+      .finally(() => { if (!--left) done(); });
+  });
+  return seen.slice();
+}
+const standing = seen => NODES.map(n => {
+  const s = seen.find(x => x.host === n.host);
+  return n.host + " " + (!s ? "no answer yet" : s.height || "no answer (" + s.why + ")");
+}).join(", ");
+// one request's view of the chain: v.height is the block every fact is read at. It is never before this signer's own
+// last transaction, nor before the block our own node stood at (the keeper planned on it a moment ago: read earlier, the
+// rewards it stakes would look short), and always one an independent node has reached, which bounds the timeout height.
+// Both waits only save a refusal, so they end after CATCHUP_MS, whatever one node claims: this account's sequence is read
+// at the same block, so a signature made on facts older than its last transaction is one the chain does not take
+const CATCHUP_MS = 15_000;
+let landedAt = 0;
+const view = () => ({ from: Date.now(), height: 0, ok: new Set() });
+async function pin(v, least = 0) {
+  const t0 = Date.now();
+  let own = 0;   // where our own node stood when it first answered, not where it has got to since
+  for (let round = 1; ; round++) {
+    const seen = await askHeights(), h = commonHeight(seen, QUORUM);
+    own ||= seen.find(x => x.op === "ours")?.height || 0;
+    const want = Math.max(landedAt, least, own - h <= HEIGHT_TOL ? own : 0);
+    if (h && (h >= want || Date.now() > t0 + CATCHUP_MS)) { if (h < landedAt) landedAt = 0; v.height = h; return; }
+    if (!h && (round >= 3 || Date.now() > v.from + SIGN_MS)) throw new Error(`rpc: no ${QUORUM} nodes stand together: ` + standing(seen));
+    await sleep(h ? 400 : 1000);
   }
-  return clientPromise;
+}
+// one fact at v.height, asked of every node: the answer QUORUM operators give, as soon as they have given it. State at a
+// height is the same on every node, so honest answers are equal to the letter; anything else is refused
+async function agree(v, what, read) {
+  if (Date.now() > v.from + SIGN_MS) throw new Error("rpc: too slow, " + what + " not read in time, nothing signed");
+  return new Promise((resolve, reject) => {
+    const said = new Map(), notes = [];
+    let left = NODES.length, done = false;
+    for (const n of NODES) (async () => {
+      const get = () => ask(n, c => read(QueryClient.withExtensions({ abciQuery: p => c.abciQuery({ ...p, height: v.height }) },
+        setupAuthExtension, setupAuthzExtension, setupDistributionExtension, setupSlashingExtension, setupStakingExtension)));
+      try {
+        // a second try for a hiccup, or for a node one block behind
+        const value = await get().catch(async () => { await sleep(700); return get(); });
+        const key = JSON.stringify(value, (k, x) => typeof x === "bigint" ? String(x) : x), ops = said.get(key) || new Set();
+        said.set(key, ops.add(n.op)); v.ok.add(n); notes.push(n.host + " answered");
+        if (said.size > 1) logErr(`the nodes differ on ${what} at block ${v.height}, last from ${n.host}`);
+        if (!done && ops.size >= QUORUM) { done = true; resolve(value); }
+      } catch (e) { notes.push(`${n.host} no answer (${reason(e)})`); }
+      if (!--left && !done) reject(new Error(`rpc: no ${QUORUM} nodes agree on ${what} at block ${v.height}: ` + notes.join(", ")));
+    })();
+  });
+}
+// every page of a list query
+async function pages(get, pick) {
+  const out = []; let key, n = 0;
+  do {
+    const r = await get(key);
+    out.push(...(pick(r) || [])); key = r.pagination?.nextKey;
+    if (++n > 50) throw new Error("a list of over 50 pages");
+  } while (key && key.length);
+  return out;
 }
 
 // one signer, one sequence: requests are executed strictly one after another
@@ -137,9 +242,16 @@ const isVal = s => typeof s === "string" && /^atonevaloper1[02-9ac-hj-np-z]{38}$
 const isAmt = s => /^[1-9]\d{0,17}$/.test(String(s));
 
 // ---- policy: pure functions, no I/O (audit 2026-09-30) ----
-// top() and EDGE MUST match keeper.py's top() and EDGE: the keeper plans inside this
+// the newest block two operators' nodes stand together at: of the highest two within HEIGHT_TOL of each other, the lower.
+// One node far ahead or far behind the others is left out; 0 when no two stand together
+function commonHeight(seen, quorum) {
+  const s = seen.filter(x => x.height).sort((a, b) => b.height - a.height);
+  if (quorum === 1) return s[0]?.height || 0;
+  for (let i = 0; i < s.length; i++) for (let j = i + 1; j < s.length; j++) if (s[i].op !== s[j].op && s[i].height - s[j].height <= HEIGHT_TOL) return s[j].height;
+  return 0;
+}
+// top() and apEdge() MUST match keeper.py's top() and ap_edge(): the keeper plans inside this
 // window and the signer refuses anything outside it
-const EDGE = 3;   // the bottom guard when the returning list cannot be read (moves and restakes alike)
 // the shelf rise (operator, 2026-10-01): the largest fifth never take stake - ranks 21 to n-3 of 100 (it was a fixed 20,
 // which on testnet's 44 left nothing to do)
 const top = n => Math.floor(n / 5);
@@ -152,9 +264,8 @@ function rankSet(validators) {
 }
 // keeper.py ap_edge() (operator, 2026-11-03): Autopilot may use every slot down to the last, less one for each validator
 // that left the set within the unbonding period and holds more than that slot (it would push the last one out on its
-// return). back: those validators' stakes, largest first; unreadable = the old fixed EDGE (fail closed)
+// return). back: those validators' stakes, largest first (no two nodes agree on them = the request is refused before this)
 function apEdge(ranked, back) {
-  if (!back) return EDGE;
   let e = 0;
   for (const t of back) if (e < ranked.length && t > ranked[ranked.length - 1 - e].tokens) e++;
   return e;
@@ -172,7 +283,7 @@ function checkMoves(ranked, moves, back) {
   return null;
 }
 // a restake's validator: bonded, not jailed, above the same bottom guard as a move (operator, 2026-11-04: Restake follows
-// the wallet's stake down to the last slot, less one slot for each returning validator; unreadable = the last 3)
+// the wallet's stake down to the last slot, less one slot for each returning validator)
 function checkStake(ranked, stake, back) {
   const n = ranked.length, idx = new Map(ranked.map((v, i) => [v.op, i])), hi = n - 1 - apEdge(ranked, back);
   for (const s of stake) {
@@ -189,78 +300,79 @@ function sumBySrc(moves) {
   for (const m of moves) out.set(m.src, (out.get(m.src) || 0n) + BigInt(m.amount));
   return out;
 }
-// the per-delegator day: one timestamp per stake-moving message signed (redelegations and delegations, both
-// endpoints; reward claims move nothing and are not counted). Room is what the last 24 hours leave of MAX_MOVES_DAY
-function capHeld(log, granter, now) {
-  const kept = (log.get(granter) || []).filter(t => t > now - DAY_MS);
-  if (kept.length) log.set(granter, kept); else log.delete(granter);
-  return kept.length;
-}
-function capRecord(log, granter, count, now) {
-  const l = log.get(granter) || [];
-  for (let i = 0; i < count; i++) l.push(now);
-  log.set(granter, l);
-  daySave(log, now);
-}
-// the per-delegator day survives a restart (2026-10-01; it lived in memory only, so a restart reset every wallet's
-// 60): kept in systemd's StateDirectory as day.json, written atomically after every signed request and read back at
-// start. With no StateDirectory it stays in memory, and says so once
+// ---- the two counts (audit 2026-12-22): every signature is counted, on disk, BEFORE it is made, and never taken back.
+// The answer to a broadcast can be lost, can be a lie, or a restart can come while it is waited for: a count that
+// depended on it forgot transactions that landed. One the chain refuses costs its place in the day although no fee was
+// paid: 6 against some 9,850 that landed up to 2026-12-22, all on one day when the treasury ran empty
 const DAY_FILE = process.env.STATE_DIRECTORY ? path.join(process.env.STATE_DIRECTORY.split(":")[0], "day.json") : null;
-function daySave(log, now) {
-  if (!DAY_FILE) return;
-  const out = {};
-  for (const [g, l] of log) { const kept = l.filter(t => t > now - DAY_MS); if (kept.length) out[g] = kept; }
-  try { fs.writeFileSync(DAY_FILE + ".tmp", JSON.stringify(out), { mode: 0o600 }); fs.renameSync(DAY_FILE + ".tmp", DAY_FILE); }
-  catch (e) { console.error("autopilot-signer: could not keep the day log: " + e.message); }
-}
-function dayLoad(log, now) {
-  if (!DAY_FILE) { console.log("autopilot-signer: no StateDirectory - the per-delegator day is kept in memory only"); return; }
-  let d = {};
-  try { d = JSON.parse(fs.readFileSync(DAY_FILE, "utf8")); }
-  catch (e) { if (e.code !== "ENOENT") console.error("autopilot-signer: day log unreadable, starting empty: " + e.message); return; }
-  let n = 0;
-  for (const [g, l] of Object.entries(d)) {
-    if (!isAcc(g) || !Array.isArray(l)) continue;
-    const kept = l.filter(t => Number.isFinite(t) && t > now - DAY_MS && t <= now + 60_000);
-    if (kept.length) { log.set(g, kept); n += kept.length; }
-  }
-  console.log(`autopilot-signer: day log read, ${n} messages in the last 24 hours across ${log.size} delegators`);
-}
-// the treasury's day: [ms, uphoton] for every broadcast, oldest first, kept beside day.json as fees.json (written
-// after every broadcast, read back at start, so a restart does not reset it)
 const FEE_FILE = DAY_FILE ? path.join(path.dirname(DAY_FILE), "fees.json") : null;
-function feeHeld(log, now) {
-  while (log.length && log[0][0] <= now - DAY_MS) log.shift();
-  return log.reduce((a, x) => a + x[1], 0);
+if (!DAY_FILE) log("no StateDirectory - the day's counts are kept in memory only, a restart clears them");
+// on the disk itself (fsync), not only in the kernel's memory, or it throws and the caller signs nothing
+function keep(file, data) {
+  if (!file) return;
+  const sync = (f, flag, text) => {
+    const fd = fs.openSync(f, flag, 0o600);
+    try { if (text) fs.writeFileSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  };
+  sync(file + ".tmp", "w", JSON.stringify(data));
+  fs.renameSync(file + ".tmp", file);
+  sync(path.dirname(file), "r");
 }
-function feeOpens(log, now) {   // when the window is back under FEE_DAY_MAX
-  let left = feeHeld(log, now), at = now;
-  for (const [t, f] of log) { if (left <= FEE_DAY_MAX) break; left -= f; at = t + DAY_MS; }
+// a count file read back at start: its rows, null when there is none yet. One that cannot be read is kept aside and
+// counts as a full day from now (full), written in its place so a restart does not push the opening later; it opens by
+// itself in 24 hours, or at once when the file is deleted and the signer restarted (ops review 2026-12-07)
+function readBack(file, good, full, now) {
+  let d;
+  try { d = JSON.parse(fs.readFileSync(file, "utf8")); if (good(d)) return d; logErr(file + " does not hold what it should"); }
+  catch (e) { if (e.code === "ENOENT") return null; logErr(`${file} unreadable: ${e.message}`); }
+  try { fs.renameSync(file, file + ".bad-" + now); keep(file, full); } catch (e) { logErr(`could not set ${file} aside: ${e.message}`); }
+  logErr(`the day counts as full until ${new Date(now + DAY_MS).toISOString()} (delete ${file} and restart to open it sooner)`);
+  return full;
+}
+const isTime = t => Number.isFinite(t) && t >= 0;
+// the per-delegator day: one timestamp per stake-moving message signed (redelegations and delegations, both
+// endpoints; reward claims move nothing and are not counted). Room is what the last 24 hours leave of MAX_MOVES_DAY.
+// "*" stands for every delegator: a day.json that could not be read
+const heldBy = (day, g, now) => (day.get(g) || []).filter(t => t > now - DAY_MS);
+const capHeld = (day, granter, now) => heldBy(day, "*", now).length ? MAX_MOVES_DAY : heldBy(day, granter, now).length;
+function capRecord(day, granter, count, now) {
+  const mine = heldBy(day, granter, now).concat(Array(count).fill(now)), all = {};
+  for (const g of day.keys()) { const kept = heldBy(day, g, now); if (kept.length) all[g] = kept; else day.delete(g); }
+  if (mine.length) all[granter] = mine;
+  keep(DAY_FILE, all); if (mine.length) day.set(granter, mine);
+}
+const isDay = d => d && typeof d === "object" && !Array.isArray(d)
+  && Object.entries(d).every(([g, l]) => (isAcc(g) || g === "*") && Array.isArray(l) && l.every(isTime));
+function dayLoad(day, now) {
+  const d = DAY_FILE && readBack(DAY_FILE, isDay, { "*": [now] }, now);
+  if (!d) return;
+  for (const [g, l] of Object.entries(d)) {
+    const kept = l.filter(t => t > now - DAY_MS).map(t => Math.min(t, now));   // one from the future (the clock went back) counts from now
+    if (kept.length) day.set(g, kept);
+  }
+  log(`day log read, ${[...day.values()].reduce((a, l) => a + l.length, 0)} messages in the last 24 hours across ${day.size} delegators`);
+}
+// the treasury's day: [ms, uphoton] for every signature, oldest first
+function feeHeld(fees, now) {
+  while (fees.length && fees[0][0] <= now - DAY_MS) fees.shift();
+  return fees.reduce((a, x) => a + x[1], 0);
+}
+function feeOpens(fees, now) {   // when the window is back under FEE_DAY_MAX
+  let left = feeHeld(fees, now), at = now;
+  for (const [t, f] of fees) { if (left <= FEE_DAY_MAX) break; left -= f; at = t + DAY_MS; }
   return at;
 }
-function feeWrite(log, now) {
-  if (!FEE_FILE) return;
-  try { fs.writeFileSync(FEE_FILE + ".tmp", JSON.stringify(log.filter(x => x[0] > now - DAY_MS)), { mode: 0o600 }); fs.renameSync(FEE_FILE + ".tmp", FEE_FILE); }
-  catch (e) { console.error("autopilot-signer: could not keep the fee log: " + e.message); }
+function feeRecord(fees, uphoton, now) {
+  keep(FEE_FILE, fees.filter(x => x[0] > now - DAY_MS).concat([[now, uphoton]]));
+  fees.push([now, uphoton]);
 }
-function feeRecord(log, uphoton, now) { log.push([now, uphoton]); feeWrite(log, now); }
-function feeLoad(log, now) {
-  if (!FEE_FILE) { console.log("autopilot-signer: no StateDirectory - the treasury's day is kept in memory only, a restart clears it"); return; }
-  let d = null;
-  try { d = JSON.parse(fs.readFileSync(FEE_FILE, "utf8")); }
-  catch (e) { if (e.code === "ENOENT") return; console.error("autopilot-signer: fee log unreadable: " + e.message); }
-  if (!Array.isArray(d) || !d.every(x => Array.isArray(x) && Number.isFinite(x[0]) && Number.isFinite(x[1]) && x[1] >= 0)) {
-    // (ops review 2026-12-07) fail closed: the file is the signer's only memory of the treasury's day, so one that cannot
-    // be read counts as the whole line spent now. The bad file is kept aside and the full day written in its place, so a
-    // restart does not push the opening later; it opens by itself in 24 hours, or at once when fees.json is deleted
-    try { fs.renameSync(FEE_FILE, FEE_FILE + ".bad-" + now); } catch (e) { console.error("autopilot-signer: could not set the bad fee log aside: " + e.message); }
-    log.push([now, FEE_DAY_MAX + 1]); feeWrite(log, now);
-    console.error(`autopilot-signer: the treasury's day counts as full until ${new Date(now + DAY_MS).toISOString()} (delete ${FEE_FILE} and restart to open it sooner)`);
-    return;
-  }
-  for (const x of d) if (x[0] > now - DAY_MS) log.push([Math.min(x[0], now), x[1]]);   // one from the future (the clock went back) counts from now
-  log.sort((a, b) => a[0] - b[0]);
-  console.log(`autopilot-signer: fee log read, ${(feeHeld(log, now) / 1e6).toFixed(4)} PHOTON in the last 24 hours (at most ${FEE_DAY_MAX / 1e6})`);
+const isFees = d => Array.isArray(d) && d.every(r => Array.isArray(r) && isTime(r[0]) && isTime(r[1]));
+function feeLoad(fees, now) {
+  const d = FEE_FILE && readBack(FEE_FILE, isFees, [[now, FEE_DAY_MAX + 1]], now);
+  if (!d) return;
+  for (const x of d) if (x[0] > now - DAY_MS) fees.push([Math.min(x[0], now), x[1]]);   // one from the future counts from now
+  fees.sort((a, b) => a[0] - b[0]);
+  log(`fee log read, ${(feeHeld(fees, now) / 1e6).toFixed(4)} PHOTON in the last 24 hours (at most ${FEE_DAY_MAX / 1e6})`);
 }
 // every caller together: at most RATE_MAX requests in any RATE_MS
 function rateTake(stamps, now) {
@@ -269,12 +381,12 @@ function rateTake(stamps, now) {
   stamps.push(now); return true;
 }
 // (red team 2026-10-01) the grants a request needs, as read from the chain: found is { typeUrl: expiry ms | null (no
-// end) | undefined (no grant) }. Missing, or ending within GRANT_MIN_MS of now -> the refusal, else null
+// end) | "none" (no grant) }. Missing, or ending within GRANT_MIN_MS of now -> the refusal, else null
 const GRANT_MIN_MS = 3_600_000;
 function grantProblem(found, need, now) {
   for (const t of need) {
     // the chain's own words, so the keeper settles and holds the wallet instead of retrying
-    if (found[t] === undefined) return "authorization not found: no grant for " + t.split(".").pop();
+    if (found[t] === undefined || found[t] === "none") return "authorization not found: no grant for " + t.split(".").pop();
     if (found[t] !== null && found[t] - now < GRANT_MIN_MS) return "authorization expired: the grant for " + t.split(".").pop() + " ends within an hour";
   }
   return null;
@@ -329,79 +441,45 @@ function consHex(v) {
   const val = v.consensusPubkey?.value; if (!val || val[0] !== 0x0a) return "";
   return crypto.createHash("sha256").update(Buffer.from(val.slice(2, 2 + val[1]))).digest("hex").slice(0, 40);
 }
-// the bonded set from this signer's own RPC, read at most once a minute (and again after every tx it signs)
+// the bonded set, read at most once a minute (and again after every tx it signs), with the stakes of the validators that
+// can come back (.back): out of the set within the unbonding period, jailed or dropped. A tombstoned one never returns
+// (operator, 2026-11-03)
 const SET_TTL_MS = 60_000;
 let setCache = { at: 0, ranked: null };
-async function bondedSet(query) {
+async function bondedSet(v) {
   if (setCache.ranked && Date.now() - setCache.at < SET_TTL_MS) return setCache.ranked;
-  const all = []; let key, pages = 0;
-  do {
-    const r = await query.staking.validators("BOND_STATUS_BONDED", key);
-    all.push(...(r.validators || [])); key = r.pagination?.nextKey;
-    if (++pages > 50) throw new Error("bonded set: too many pages");
-  } while (key && key.length);
-  const ranked = rankSet(all);
+  const list = (q, status) => pages(k => q.staking.validators(status, k), r => r.validators);
+  const ranked = await agree(v, "the bonded set", async q => rankSet(await list(q, "BOND_STATUS_BONDED")));
   if (!ranked.length) throw new Error("bonded set is empty");
-  // the validators that can come back: left the set within the unbonding period (jailed or dropped)
-  let back = null;
-  try {
-    const un = []; let k2, p2 = 0;
-    do {
-      const r = await query.staking.validators("BOND_STATUS_UNBONDING", k2);
-      un.push(...(r.validators || [])); k2 = r.pagination?.nextKey;
-      if (++p2 > 50) throw new Error("unbonding set: too many pages");
-    } while (k2 && k2.length);
-    // a tombstoned validator never returns (operator, 2026-11-03); signing infos unreadable = all count (the safe side)
-    let tomb = new Set();
-    try {
-      let k3, p3 = 0;
-      do {
-        const r = await query.slashing.signingInfos(k3);
-        for (const i of r.info || []) if (i.tombstoned) tomb.add(toHex(fromBech32(i.address).data));
-        k3 = r.pagination?.nextKey; if (++p3 > 50) throw new Error("signing infos: too many pages");
-      } while (k3 && k3.length);
-    } catch (e) { tomb = new Set(); console.error("signing infos unreadable, tombstoned counted as returning:", e.message); }
-    back = un.filter(v => !tomb.has(consHex(v))).map(v => BigInt(v.tokens)).sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
-  } catch (e) { console.error("unbonding set unreadable, last " + EDGE + " slots refused:", e.message); }
-  ranked.back = back;
+  const out = await agree(v, "the unbonding set", async q => (await list(q, "BOND_STATUS_UNBONDING")).map(x => ({ cons: consHex(x), tokens: BigInt(x.tokens) })));
+  // 90, bech32's own limit: without it this library refuses every address (audit 2026-12-22, the rule never worked)
+  const tomb = !out.length ? [] : await agree(v, "the tombstoned list", async q => (await pages(k => q.slashing.signingInfos(k), r => r.info))
+    .filter(i => i.tombstoned).map(i => toHex(fromBech32(i.address, 90).data)));
+  ranked.back = out.filter(x => !tomb.includes(x.cons)).map(x => x.tokens).sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
   setCache = { at: Date.now(), ranked };
   return ranked;
-}
-// the delegator's stake at one validator, in uatone (0 when there is none)
-async function delegated(query, delegator, validator) {
-  try {
-    const r = await query.staking.delegation(delegator, validator);
-    const b = r.delegationResponse?.balance;
-    return b && b.denom === "uatone" ? BigInt(b.amount) : 0n;
-  } catch (e) {
-    if (/not found/i.test(String(e.message || e))) return 0n;
-    throw e;
-  }
 }
 const capLog = new Map(), rateLog = [], feeLog = [];
 dayLoad(capLog, Date.now());
 feeLoad(feeLog, Date.now());
-// the grants granter -> this signer for each message type: its expiry in ms, null with none, undefined when there is
-// no grant (the chain answers "not found" for a missing or expired one); any other error is thrown (a 500, no tx)
-async function grantsFor(query, granter, grantee, types) {
+// the delegator's stake at each validator, in uatone: { validator: "amount" }
+const stakeOf = async (q, delegator) => Object.fromEntries((await pages(k => q.staking.delegatorDelegations(delegator, k), r => r.delegationResponses))
+  .filter(d => d.balance?.denom === "uatone").map(d => [d.delegation.validatorAddress, d.balance.amount]));
+// the delegator's pending rewards at each validator, in whole uatone (the chain keeps 18 decimals): { validator: "amount" }
+const rewardsOf = async (q, delegator) => Object.fromEntries(((await q.distribution.delegationTotalRewards(delegator)).rewards || [])
+  .map(r => [r.validatorAddress, String((r.reward || []).filter(c => c.denom === "uatone").reduce((a, c) => a + BigInt(c.amount) / 10n ** 18n, 0n))]));
+// the grants granter -> this signer for each message type: its expiry in ms, null with none, "none" when there is no
+// grant (the chain answers "not found" for a missing or expired one); any other error is no answer
+async function grantsFor(q, granter, types) {
   const found = {};
   for (const t of types) {
     try {
-      const r = await query.authz.grants(granter, grantee, t);
-      const g = (r.grants || [])[0];
-      if (!g) { found[t] = undefined; continue; }
-      const e = g.expiration;
-      found[t] = e ? Number(e.seconds) * 1000 + Math.floor(Number(e.nanos || 0) / 1e6) : null;
-    } catch (e) {
-      if (/not found/i.test(String(e.message || e))) { found[t] = undefined; continue; }
-      throw e;
-    }
+      const g = ((await q.authz.grants(granter, SENDER, t)).grants || [])[0], e = g?.expiration;
+      found[t] = !g ? "none" : e ? Number(e.seconds) * 1000 + Math.floor(Number(e.nanos || 0) / 1e6) : null;
+    } catch (e) { if (!/not found/i.test(String(e.message || e))) throw e; found[t] = "none"; }
   }
   return found;
 }
-
-// simulate, refuse over the gas ceiling, then sign with a timeout height; the day's count is kept for every broadcast,
-// whatever its code (red team 2026-10-01: a tx that lands and fails is paid for too), and one sent and not yet seen
 function pbField(buf, num) {   // the first length-delimited field `num` of a protobuf message (all a DecCoin needs)
   let i = 0;
   const varint = () => { let v = 0, s = 0, b; do { b = buf[i++]; v += (b & 0x7f) * 2 ** s; s += 7; } while (b & 0x80); return v; };
@@ -412,39 +490,73 @@ function pbField(buf, num) {   // the first length-delimited field `num` of a pr
   }
   return null;
 }
-async function gasPrice(client) {
-  try {
-    const d = new TextEncoder().encode("uphoton");
-    const r = await client.forceGetCometClient().abciQuery({ path: "/cosmos.dynamicfee.v1.Query/GasPrice", data: Uint8Array.from([0x0a, d.length, ...d]) });
-    if (r.code) throw new Error("query code " + r.code);
-    const coin = pbField(r.value, 1), amt = coin && pbField(coin, 2);
-    const p = amt ? Number(new TextDecoder().decode(amt)) / 1e18 : 0;   // a LegacyDec travels as an integer of 18 decimals
-    if (!(p > 0)) throw new Error("no price");
-    return GasPrice.fromString(Math.min(p * GAS_HEAD, GAS_CAP).toFixed(9) + "uphoton");
-  } catch (e) {
-    console.log("autopilot-signer: chain gas price unreadable (" + (e.message || e) + "), paying " + GAS);
-    return GasPrice.fromString(GAS);
+// the chain's live price of gas, as the integer of 18 decimals a LegacyDec travels as
+async function chainPrice(q) {
+  const d = new TextEncoder().encode("uphoton");
+  const r = await q.queryAbci("/cosmos.dynamicfee.v1.Query/GasPrice", Uint8Array.from([0x0a, d.length, ...d]));
+  const coin = pbField(r.value, 1), amt = coin && pbField(coin, 2), p = amt ? new TextDecoder().decode(amt) : "";
+  if (!(Number(p) > 0)) throw new Error("no gas price");
+  return p;
+}
+// the gas a transaction would use, from one node: it reads its latest state, so two nodes can differ a little. An
+// independent one that has answered this request before our own; the worst a wrong figure does is MAX_GAS at GAS_CAP
+async function gasOf(v, msgs, memo) {
+  let why = null;
+  for (const n of [...NODES].sort((a, b) => (v.ok.has(b) - v.ok.has(a)) || ((a.op === "ours") - (b.op === "ours")))) {
+    try { return await ask(n, c => SigningStargateClient.createWithSigner(c, guarded(WALLET)).simulate(SENDER, msgs, memo)); }
+    catch (e) { if (!why || (chainSaid(e) && !chainSaid(why))) why = e; }
   }
+  throw why;
 }
 
-async function signChecked(client, sender, granter, msgs, memo, moving) {
+// simulate, refuse over the gas ceiling, count the transaction on disk, then sign it with a timeout height and send it
+async function signChecked(v, granter, msgs, memo, moving) {
   // the treasury's day first: past it nothing is simulated or signed (keeper.py reads "treasury fee limit" and "opens")
   const spent = feeHeld(feeLog, Date.now());
   if (spent > FEE_DAY_MAX) return { refused: `treasury fee limit: ${(spent / 1e6).toFixed(4)} PHOTON in 24 hours, over ${FEE_DAY_MAX / 1e6}; opens ${new Date(feeOpens(feeLog, Date.now())).toISOString().slice(0, 19)}Z` };
-  const gas = await client.simulate(sender, msgs, memo);
-  const limit = Math.ceil(gas * GAS_MARGIN);
+  const price = Number(await agree(v, "the gas price", chainPrice)) / 1e18;
+  const { accountNumber, sequence } = await agree(v, "this account", async q => { const a = accountFromAny(await q.auth.account(SENDER)); return { accountNumber: a.accountNumber, sequence: a.sequence }; });
+  const limit = Math.ceil(await gasOf(v, msgs, memo) * GAS_MARGIN);
   if (limit > MAX_GAS) return { refused: `gas ${limit} is more than the ceiling ${MAX_GAS}` };
-  const height = await client.getHeight();
-  const fee = calculateFee(limit, await gasPrice(client)), cost = Number(fee.amount[0].amount);
-  try {
-    const result = await client.signAndBroadcast(sender, msgs, fee, memo, BigInt(height + TIMEOUT_BLOCKS));
-    capRecord(capLog, granter, moving, Date.now()); feeRecord(feeLog, cost, Date.now());
-    if (result.code === 0) setCache.at = 0;
-    return { result };
-  } catch (e) {
-    if (e && e.txId) { capRecord(capLog, granter, moving, Date.now()); feeRecord(feeLog, cost, Date.now()); setCache.at = 0; }
-    throw e;
+  const fee = calculateFee(limit, GasPrice.fromString(Math.min(price * GAS_HEAD, GAS_CAP).toFixed(9) + "uphoton")), timeout = v.height + TIMEOUT_BLOCKS;
+  // the caller may have given up on a request this old, and would not know of what it signs
+  if (Date.now() > v.from + SIGN_MS) throw new Error("rpc: too slow, nothing signed");
+  try { capRecord(capLog, granter, moving, Date.now()); feeRecord(feeLog, Number(fee.amount[0].amount), Date.now()); }
+  catch (e) { throw new Error("the day's count cannot be kept on disk, nothing signed: " + (e.code || e.message)); }
+  const bytes = TxRaw.encode(await OFFLINE.sign(SENDER, msgs, fee, memo, { accountNumber, sequence, chainId: CHAIN_ID }, BigInt(timeout))).finish();
+  const result = await land(v, bytes, crypto.createHash("sha256").update(bytes).digest("hex").toUpperCase());
+  landedAt = Math.min(result.height, timeout);
+  return { result };
+}
+// send a signed transaction and wait for its block. To our own node, as ever; one that gives no answer may still have
+// taken it, so the same bytes go to the next (the chain takes them once) and the transaction is looked for by its hash.
+// It counts whatever is said here
+async function land(v, bytes, hash) {
+  let lost = false;
+  for (const n of [...NODES].sort((a, b) => (v.ok.has(b) - v.ok.has(a)) || ((b.op === "ours") - (a.op === "ours")))) {
+    try {
+      const r = await ask(n, c => c.broadcastTxSync({ tx: bytes }));
+      // refused, in the words keeper.py reads; after a lost answer a refusal can mean "already there": look for it
+      if (r.code && !lost) throw Object.assign(new Error(`Broadcasting transaction failed with code ${r.code} (codespace: ${r.codespace}). Log: ${r.log}`), { refused: true });
+      break;
+    } catch (e) {
+      if (e.refused) throw e;
+      lost = true; logErr(`${n.host} gave no answer to the broadcast of ${hash}: ${reason(e)}`);
+    }
   }
+  setCache.at = 0;
+  const until = Math.min(Date.now() + LAND_MS, v.from + ANSWER_MS);
+  let found = null;
+  const look = async n => {
+    while (!found && Date.now() < until) {
+      await sleep(POLL_MS);
+      const r = await ask(n, c => c.tx({ hash: Buffer.from(hash, "hex") })).catch(() => null);
+      if (r) found = { transactionHash: hash, height: r.height, code: r.result.code, rawLog: r.result.log || "", gasUsed: r.result.gasUsed };
+    }
+  };
+  await Promise.race([sleep(until - Date.now()), ...NODES.map(async n => { await look(n); if (!found) await sleep(until - Date.now()); })]);
+  if (!found) throw new Error(`Transaction with ID ${hash} was submitted but was not yet found on the chain. You might want to check later.`);
+  return found;
 }
 
 function readBody(req) { return new Promise((res, rej) => { let d = ""; req.on("data", c => { d += c; if (d.length > 65536) { rej(new Error("body too large")); req.destroy(); } }); req.on("end", () => res(d)); req.on("error", rej); }); }
@@ -456,8 +568,12 @@ const server = http.createServer(async (req, res) => {
   if (!authorised(req.headers["x-gata-secret"])) return send(401, { error: "unauthorized" });
   if (!rateTake(rateLog, Date.now())) return send(429, { error: "rate limit: at most " + RATE_MAX + " requests a minute" });
   try {
-    if (req.method === "GET" && req.url === "/whoami") { const { sender } = await getClient(); return send(200, { address: sender, chain_id: CHAIN_ID }); }
-    if (req.method === "POST" && req.url === "/authz-restake") return await restake(JSON.parse(await readBody(req)), send);
+    if (req.method === "GET" && req.url === "/whoami") {
+      const seen = await askHeights(), height = commonHeight(seen, QUORUM);
+      return send(height ? 200 : 503, { address: SENDER, chain_id: CHAIN_ID, height, nodes: standing(seen) });
+    }
+    const v = view();
+    if (req.method === "POST" && req.url === "/authz-restake") return await restake(v, JSON.parse(await readBody(req)), send);
     if (req.method !== "POST" || req.url !== "/authz-exec") return send(404, { error: "not found" });
     const body = JSON.parse(await readBody(req));
     const { granter, moves } = body;
@@ -468,24 +584,25 @@ const server = http.createServer(async (req, res) => {
     }
     const memo = memoOf(body.memo, "GATA AtomOne Autopilot");
     if (memo.error) return send(400, { error: memo.error });
-    const { client, sender, query } = await getClient();
     // the policy, the day's count and the signature in one turn of the queue: two requests cannot both pass the cap
     const out = await serial(async () => {
       if (capHeld(capLog, granter, Date.now()) + moves.length > MAX_MOVES_DAY) return { code: 400, err: "daily move limit (" + MAX_MOVES_DAY + ") reached" };
-      const gp = grantProblem(await grantsFor(query, granter, sender, [REDEL_URL]), [REDEL_URL], Date.now());
+      await pin(v);
+      const gp = grantProblem(await agree(v, "the grants", q => grantsFor(q, granter, [REDEL_URL])), [REDEL_URL], Date.now());
       if (gp) return { code: 409, err: gp };
-      const rk = await bondedSet(query), bad = checkMoves(rk, moves, rk.back);
+      const rk = await bondedSet(v), bad = checkMoves(rk, moves, rk.back);
       if (bad) return { code: 400, err: bad };
+      const held = await agree(v, "the delegator's stake", q => stakeOf(q, granter));
       for (const [src, amt] of sumBySrc(moves)) {
-        const has = await delegated(query, granter, src);
+        const has = BigInt(held[src] || 0);
         if (has < amt) return { code: 400, err: `not enough delegation at ${src}: ${has} uatone, ${amt} asked` };
       }
       const inner = moves.map(m => ({
         typeUrl: "/cosmos.staking.v1beta1.MsgBeginRedelegate",
         value: MsgBeginRedelegate.encode({ delegatorAddress: granter, validatorSrcAddress: m.src, validatorDstAddress: m.dst, amount: { denom: "uatone", amount: String(m.amount) } }).finish(),
       }));
-      const exec = { typeUrl: "/cosmos.authz.v1beta1.MsgExec", value: { grantee: sender, msgs: inner } };
-      const r = await signChecked(client, sender, granter, [exec], memo.memo, moves.length);
+      const exec = { typeUrl: "/cosmos.authz.v1beta1.MsgExec", value: { grantee: SENDER, msgs: inner } };
+      const r = await signChecked(v, granter, [exec], memo.memo, moves.length);
       return r.refused ? { code: 400, err: r.refused } : r;
     });
     if (out.err) { console.log(`autopilot-signer: exec granter=${granter} refused: ${out.err}`); return send(out.code, { error: out.err }); }
@@ -499,14 +616,7 @@ const server = http.createServer(async (req, res) => {
     return send(500, { error: String(e.message || e) });
   }
 });
-// the rewards pending for one delegation, in whole uatone (the chain keeps 18 decimals)
-async function pending(query, delegator, validator) {
-  const r = await query.distribution.delegationRewards(delegator, validator);
-  let t = 0n;
-  for (const c of r.rewards || []) if (c.denom === "uatone") t += BigInt(c.amount) / 10n ** 18n;
-  return t;
-}
-async function restake(body, send) {
+async function restake(v, body, send) {
   const { granter, claim, stake } = body;
   // a restake never sends: every claimed reward is staked back, GATA takes no share
   if (body.send != null) return send(400, { error: "a restake never sends" });
@@ -516,29 +626,35 @@ async function restake(body, send) {
   if (!Array.isArray(stake) || stake.length > MAX_MOVES || !stake.every(s => s && isVal(s.validator) && isAmt(s.amount))) return send(400, { error: "bad stake" });
   const memo = memoOf(body.memo, "GATA AtomOne Restake");
   if (memo.error) return send(400, { error: memo.error });
-  const { client, sender, query } = await getClient();
   const res = await serial(async () => {
     if (capHeld(capLog, granter, Date.now()) + stake.length > MAX_MOVES_DAY) return { code: 400, err: "daily move limit (" + MAX_MOVES_DAY + ") reached" };
     const need = stake.length ? [WDRAW_URL, DELEG_URL] : [WDRAW_URL];
-    const gp = grantProblem(await grantsFor(query, granter, sender, need), need, Date.now());
+    await pin(v);
+    const gp = grantProblem(await agree(v, "the grants", q => grantsFor(q, granter, need)), need, Date.now());
     if (gp) return { code: 409, err: gp };
-    const rk = await bondedSet(query), bad = checkStake(rk, stake, rk.back);
+    const rk = await bondedSet(v), bad = checkStake(rk, stake, rk.back);
     if (bad) return { code: 400, err: bad };
     // rewards must come back to the delegator: otherwise the claim lands elsewhere and a
     // stake of 'the same amount' would be the delegator's own liquid ATONE
-    const wa = await query.distribution.delegatorWithdrawAddress(granter);
-    if (wa.withdrawAddress !== granter) return { code: 409, err: "rewards are paid to another address" };
-    let rewards = 0n;
-    for (const v of claim) rewards += await pending(query, granter, v);
+    const paidTo = await agree(v, "the withdraw address", async q => (await q.distribution.delegatorWithdrawAddress(granter)).withdrawAddress);
+    if (paidTo !== granter) return { code: 409, err: "rewards are paid to another address" };
     const staked = stake.reduce((a, s) => a + BigInt(s.amount), 0n);
+    let rewards = 0n;
+    for (let go = 1; ; go++) {
+      const each = await agree(v, "the pending rewards", q => rewardsOf(q, granter));
+      rewards = claim.reduce((a, c) => a + BigInt(each[c] || 0), 0n);
+      // short: the keeper may have read them a block later than this one. They grow every block, so look again twice
+      if (staked + out <= rewards || go === 3) break;
+      await pin(v, v.height + 1);
+    }
     if (staked + out > rewards) return { code: 409, err: "more than the rewards pending", rewards };
     if (staked + out === 0n) return { code: 400, err: "nothing to do" };
     const inner = claim.map(v => ({ typeUrl: "/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
       value: MsgWithdrawDelegatorReward.encode({ delegatorAddress: granter, validatorAddress: v }).finish() }))
       .concat(stake.map(s => ({ typeUrl: "/cosmos.staking.v1beta1.MsgDelegate",
         value: MsgDelegate.encode({ delegatorAddress: granter, validatorAddress: s.validator, amount: { denom: "uatone", amount: String(s.amount) } }).finish() })))
-    const exec = { typeUrl: "/cosmos.authz.v1beta1.MsgExec", value: { grantee: sender, msgs: inner } };
-    const r = await signChecked(client, sender, granter, [exec], memo.memo, stake.length);
+    const exec = { typeUrl: "/cosmos.authz.v1beta1.MsgExec", value: { grantee: SENDER, msgs: inner } };
+    const r = await signChecked(v, granter, [exec], memo.memo, stake.length);
     return r.refused ? { code: 400, err: r.refused } : { ...r, rewards, staked };
   });
   if (res.err) {
@@ -551,5 +667,9 @@ async function restake(body, send) {
   return send(200, { txhash: result.transactionHash, height: result.height, rewards: rewards.toString(), gas_used: result.gasUsed?.toString?.() });
 }
 
-getClient().then(({ sender }) => console.log("autopilot-signer: signing as " + sender)).catch(e => console.error("autopilot-signer: " + (e.message || e)));
+log("signing as " + SENDER);
+askHeights(true).then(seen => {
+  if (commonHeight(seen, QUORUM)) log(`nodes: ${standing(seen)}; enough to sign`);
+  else logErr(`nodes: ${standing(seen)}; NOT ENOUGH to sign, every request is refused until two stand together`);
+});
 server.listen(PORT, BIND, () => console.log(`autopilot-signer: listening on ${BIND}:${PORT}`));
