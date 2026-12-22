@@ -224,6 +224,8 @@ function txHash(raw){
     return Array.from(new Uint8Array(h)).map(function(b){ return ("0" + b.toString(16)).slice(-2); }).join("").toUpperCase(); });
 }
 function shut(hash){ OPEN = OPEN.filter(function(o){ return o.hash !== hash; }); }
+/* one sequence, one transaction: with the fate of one known, every other at that sequence is over */
+function settle(addr, seq){ OPEN = OPEN.filter(function(o){ return o.addr !== addr || o.seq !== seq; }); }
 function what(msgs, memo){ return JSON.stringify([msgs, memo || ""]); }
 function deliver(raw, addr, sequence, id, step){
   step("broadcasting");
@@ -242,23 +244,28 @@ function deliver(raw, addr, sequence, id, step){
     });
   }).then(function(h){
     step("pending", h);
-    return waitFor(h).then(function(r){ shut(h); return r; }, function(e){ if(!e.open) shut(h); throw e; });
+    return waitFor(h).then(function(r){ settle(addr, Number(sequence)); return r; }, function(e){ if(!e.open) settle(addr, Number(sequence)); throw e; });
   });
 }
-/* null, or the transaction with these same messages that did land */
+/* null, or the transaction with these same messages that did land. When its sequence is used and the chain does not list
+   it, the index may only be late: this press signs nothing and says so, the next one signs (ops review 2026-12-22) */
 function landed(addr, sequence, id){
-  var mine = OPEN.filter(function(o){ return o.addr === addr && Number(sequence) > o.seq; });
-  return mine.reduce(function(p, o){ return p.then(function(got){
-    if(got) return got;
-    return lookup(o.hash, 3).then(function(r){ shut(o.hash); return r && !r.failed && o.id === id ? r : null; });
-  }); }, Promise.resolve(null));
+  var mine = OPEN.filter(function(o){ return o.addr === addr && o.id === id && Number(sequence) > o.seq; });
+  if(!mine.length) return Promise.resolve(null);
+  return (function round(n){
+    return Promise.all(mine.map(function(o){ return found(o.hash); })).then(function(rs){
+      for(var i = 0; i < rs.length; i++) if(rs[i]){ settle(addr, mine[i].seq); return rs[i].failed ? null : rs[i]; }
+      if(n > 1) return new Promise(function(res){ setTimeout(res, 2000); }).then(function(){ return round(n - 1); });
+      mine.forEach(function(o){ shut(o.hash); });
+      throw stillWaiting(mine[mine.length - 1].hash);
+    });
+  })(10);
 }
-/* what the chain says of a hash: {hash, height, gasUsed, failed} or null when it knows none after some tries (the index
-   is a moment behind the block); an unreadable chain is an error, never "none" */
-function lookup(hash, tries){
-  return found(hash).then(function(r){ if(r || tries <= 1) return r;
-    return new Promise(function(res){ setTimeout(res, 2000); }).then(function(){ return lookup(hash, tries - 1); }); });
+function stillWaiting(hash){
+  var w = new Error("Still waiting for the chain to confirm " + hash.slice(0, 12) + "\u2026 It may yet land: check Activity before trying again."); w.final = true; w.open = true; return w;
 }
+/* what the chain says of a hash: {hash, height, gasUsed, failed}, or null when it lists none; an unreadable chain is an
+   error, never "none" */
 function found(hash){
   return call("GET", "/cosmos/tx/v1beta1/txs?query=" + encodeURIComponent("tx.hash='" + hash + "'")).then(function(d){
     var tr = (d.tx_responses || [])[0] || {};
@@ -333,7 +340,7 @@ function waitFor(hash, tries){
     }).catch(function(e){
       if(e && e.final) throw e;
       if(tries < 20) return waitFor(hash, tries + 1);
-      var w = new Error("Still waiting for the chain to confirm " + hash.slice(0, 12) + "\u2026 It may yet land: check Activity before trying again."); w.final = true; w.open = true; throw w;
+      throw stillWaiting(hash);
     });
   });
 }
