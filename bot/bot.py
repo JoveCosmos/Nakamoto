@@ -55,6 +55,8 @@ API    = "https://api.telegram.org/bot" + TOKEN + "/"
 # governor alerts (2026-10-12) read the chain's own REST: governors, open proposals, a governor's vote on each
 CHAIN_API = os.environ.get("CHAIN_API", "http://127.0.0.1:3999").rstrip("/")
 GCHECK    = int(os.environ.get("GOV_CHECK_SECONDS", "300"))
+OUTBOX_S  = 6 * 3600          # an alert Telegram would not take is tried again for this long
+ANSWERS   = 20                # commands answered per chat a minute; more are dropped
 REMIND_S  = int(os.environ.get("GOV_REMIND_SECONDS", str(24 * 3600)))   # "has not voted" this long before the end
 
 if not TOKEN:
@@ -125,6 +127,8 @@ def store():
     # governors (2026-10-12): who watches which governor and what was last told about it
     c.execute("CREATE TABLE IF NOT EXISTS gsub(chat INTEGER, gov TEXT, made INTEGER, flags TEXT DEFAULT 'vms', PRIMARY KEY(chat, gov))")
     c.execute("CREATE TABLE IF NOT EXISTS gstate(gov TEXT PRIMARY KEY, m TEXT, active INTEGER, told TEXT, reminded TEXT)")
+    # alerts on their way out (2026-12-22): written together with the state that says "told", deleted once Telegram took them
+    c.execute("CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER, text TEXT, at INTEGER)")
     c.commit()
     return c
 
@@ -340,12 +344,12 @@ def govcheck(c):
         st["told"] = {k: v for k, v in st["told"].items() if k in open_ids}
         st["reminded"] = [k for k in st["reminded"] if k in open_ids]
         st["m"], st["active"] = m, int(active)
-        gov_save(c, gov, st); c.commit()
+        gov_save(c, gov, st)
         for letter, msg in events:
             for chat, fl in watchers:
-                if letter in fl:
-                    send(chat, msg); time.sleep(0.05)
+                if letter in fl: queue(c, chat, msg)
             log("governor %s: %s" % (m, GALERTS[letter][0]))
+        c.commit()
 
 
 def short(a): return a[:10] + "..." + a[-4:]
@@ -435,6 +439,12 @@ APR_STEP = {"t": 0.10}
 B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
 
+def letters(flags):
+    """the alerts a link names, each once: a /start typed by hand may repeat them without end, and every /list then
+    printed them all, about 98 messages that held up everybody's alerts (audit 2026-12-22)"""
+    return "".join(f for f in dict.fromkeys(flags) if f in ALERTS) or "d"
+
+
 def resolve_bits(arg, V):
     """`b_<flags>_<bitmap>` from the stake and redelegate cards: the set as a bitmap over
     each validator's stable number (vid in data.json), six bits per character of the
@@ -442,7 +452,7 @@ def resolve_bits(arg, V):
     if not arg.startswith("b_"):
         return []
     flags, _, bits = arg[2:].partition("_")
-    flags = "".join(f for f in flags if f in ALERTS) or "d"
+    flags = letters(flags)
     want = set()
     for k, ch in enumerate(bits):
         c = B64.find(ch)
@@ -478,7 +488,7 @@ def resolve_many(arg, V, amb=None):
     if not arg.startswith("m_"):
         return []
     flags, _, ids = arg[2:].partition("_")
-    flags = "".join(f for f in flags if f in ALERTS) or "d"
+    flags = letters(flags)
     out, seen = [], set()
     for ident in ids.split("-"):
         op = by_chex(ident, V, amb)
@@ -494,7 +504,7 @@ def resolve(arg, V, amb=None):
         return None, ""
     body = arg[2:]
     ident, _, flags = body.partition("_")
-    flags = "".join(f for f in flags if f in ALERTS) or "d"
+    flags = letters(flags)
     if ident in V:                                   # full operator address
         return ident, flags
     op = by_chex(ident, V, amb)                      # consensus address, whole or a unique prefix
@@ -534,44 +544,84 @@ def md(name, cap=220):
 GONE = set()          # chats Telegram says we can no longer reach, dropped after the pass
 
 
-def send(chat, text):
-    """One message. A 429 waits as long as Telegram asks and tries again; a 403 (the
-    reader blocked the bot or deleted the chat) marks the chat for removal, so its
-    subscriptions do not live on forever. Over Telegram's 4,096-character limit the
-    message goes out in parts, split on line ends (audit 2026-10-13: a /list of many
-    validators was refused whole and the reader got nothing)."""
-    if len(text) > 4000:
-        lines, part, ok = text.split("\n"), "", True
-        for ln in lines:
-            if part and len(part) + len(ln) + 1 > 4000:
-                ok = send(chat, part) and ok; part = ln; time.sleep(0.1)
-            else:
-                part = part + "\n" + ln if part else ln
-        return (send(chat, part) if part else True) and ok
+def parts(text):
+    """Over Telegram's 4,096-character limit a message goes out in parts, split on line ends (audit 2026-10-13: a /list
+    of many validators was refused whole and the reader got nothing); a single line that long is cut."""
+    out, part = [], ""
+    for ln in text.split("\n"):
+        ln = ln[:4000]
+        if part and len(part) + len(ln) + 1 > 4000: out.append(part); part = ln
+        else: part = part + "\n" + ln if part else ln
+    return out + [part] if part else out
+
+
+def post(chat, text, timeout=15):
+    """One message, one try: "ok"; "gone" for a chat we can no longer reach (blocked or deleted: marked for removal, so
+    its subscriptions do not live on forever); "refused" for a message Telegram will never take; "down" when Telegram
+    failed or did not answer; or the seconds it asks us to wait (429)."""
     body = urllib.parse.urlencode(dict(chat_id=chat, text=text, parse_mode="HTML",
                                        disable_web_page_preview="true")).encode()
-    for attempt in range(3):
-        try:
-            with urllib.request.urlopen(urllib.request.Request(API + "sendMessage", data=body), timeout=40) as r:
-                return bool(json.loads(r.read()).get("ok"))
-        except urllib.error.HTTPError as e:
-            try: d = json.loads(e.read())
-            except Exception: d = {}
-            if e.code == 429:
-                time.sleep(min(60, int((d.get("parameters") or {}).get("retry_after", 5)))); continue
-            if e.code == 403:
-                GONE.add(chat); log("chat %s is gone (%s)" % (chat, d.get("description", "403")))
-                return False
-            log("sendMessage %d: %s" % (e.code, d.get("description", "")[:200])); return False
-        except Exception as e:
-            log("sendMessage: %s" % e); time.sleep(2)
-    return False
+    try:
+        with urllib.request.urlopen(urllib.request.Request(API + "sendMessage", data=body), timeout=timeout) as r:
+            return "ok" if json.loads(r.read()).get("ok") else "down"
+    except urllib.error.HTTPError as e:
+        try: d = json.loads(e.read())
+        except Exception: d = {}
+        if e.code == 429:
+            return max(1, int((d.get("parameters") or {}).get("retry_after", 5)))
+        if e.code == 403:
+            GONE.add(chat); log("chat %s is gone (%s)" % (chat, d.get("description", "403")))
+            return "gone"
+        log("sendMessage %d: %s" % (e.code, str(d.get("description", ""))[:200]))
+        return "down" if e.code >= 500 or e.code in (401, 404, 408) else "refused"     # 401, 404: our token, not the message
+    except Exception as e:
+        log("sendMessage: %s" % e)
+        return "down"
+
+
+def send(chat, text):
+    """A reply to a command: tried once and never waited for, so no chat can hold up the others. Alerts go by queue()."""
+    ok = True
+    for t in parts(text): ok = post(chat, t) == "ok" and ok
+    return ok
+
+
+def queue(c, chat, text):
+    """An alert: written in the same transaction as the state that marks it told, and sent by flush(). Before 2026-12-22
+    it was sent straight away and marked told whatever came of it, so one 502 from Telegram lost it for good."""
+    for t in parts(text): c.execute("INSERT INTO outbox(chat, text, at) VALUES(?,?,?)", (chat, t, int(time.time())))
+
+
+HOLD = {}             # chat -> not before this time (a 429, or a send that failed)
+
+
+def flush(c):
+    """Send what is queued, oldest first, each chat in its own order. What Telegram did not take stays for a later pass,
+    OUTBOX_S at most. One pass takes 30 seconds at most, so the next check is never far."""
+    t0 = time.time()
+    n = c.execute("DELETE FROM outbox WHERE at < ?", (int(t0) - OUTBOX_S,)).rowcount
+    if n: log("%d alert(s) dropped: undelivered for %d hours" % (n, OUTBOX_S // 3600))
+    c.commit()
+    for chat in [k for k, t in HOLD.items() if t <= t0]: del HOLD[chat]
+    held, downs = set(HOLD), 0
+    for i, chat, text in c.execute("SELECT id, chat, text FROM outbox ORDER BY id").fetchall():
+        if time.time() - t0 > 30: break
+        if chat in held or chat in GONE: continue
+        r = post(chat, text)
+        if r == "down" or isinstance(r, int):
+            HOLD[chat] = time.time() + (60 if r == "down" else r); held.add(chat)
+            downs += r == "down"
+            if downs == 2: break                         # Telegram, not one message it chokes on: all the rest waits
+            continue
+        c.execute("DELETE FROM outbox WHERE id=?", (i,)); c.commit()
+        time.sleep(0.05)                                 # well under Telegram's limit
+    drop_gone(c)
 
 
 def drop_gone(c):
     while GONE:
         chat = GONE.pop()
-        c.execute("DELETE FROM sub WHERE chat=?", (chat,)); c.execute("DELETE FROM wsub WHERE chat=?", (chat,)); c.execute("DELETE FROM gsub WHERE chat=?", (chat,)); c.commit()
+        c.execute("DELETE FROM sub WHERE chat=?", (chat,)); c.execute("DELETE FROM wsub WHERE chat=?", (chat,)); c.execute("DELETE FROM gsub WHERE chat=?", (chat,)); c.execute("DELETE FROM outbox WHERE chat=?", (chat,)); c.commit()
         log("removed the subscriptions of chat %s" % chat)
 
 
@@ -776,7 +826,7 @@ def wallets(c, V):
         if not msgs: continue
         for chat, fl in c.execute("SELECT chat, flags FROM wsub WHERE addr=?", (addr,)).fetchall():
             for k, t in msgs:
-                if k in (fl or "ar"): send(chat, t)
+                if k in (fl or "ar"): queue(c, chat, t)
         c.execute("UPDATE wstate SET mv_at=?, rs_total=? WHERE addr=?", (mv_at, rs_total, addr)); c.commit()
 
 
@@ -789,11 +839,11 @@ def check(c, V):
 
     Each event is emitted only to the chats that asked for that letter, and only
     when the value actually changes - the stored state is what makes this one
-    message per transition rather than one per minute.
+    message per transition rather than one per minute. True when the pass was made.
     """
     height, age = tip()
     if height is None:
-        return
+        return False
     stale = age is not None and age > STALE_S
     if stale != STALE[0]:
         STALE[0] = stale
@@ -894,15 +944,12 @@ def check(c, V):
                        rank=excluded.rank, apr=excluded.apr, jail=excluded.jail, m=excluded.m,
                        rank_ref=excluded.rank_ref, jail_h=excluded.jail_h, half=excluded.half, out=excluded.out""",
                   (op, int(down), known, rank, apr_ref, v.get("jail", 0) if v else was_jail, m, rank_ref, jail_h, half, out or 0))
-        c.commit()
-
         for letter, msg in events:
             for chat, fl in watchers:
-                if letter in fl:
-                    send(chat, msg)
-                    time.sleep(0.05)                     # well under Telegram's limit
+                if letter in fl: queue(c, chat, msg)
             log("%s: %s" % (m, ALERTS[letter][1]))
-    drop_gone(c)
+        c.commit()
+    return True
 
 
 def heartbeat(username):
@@ -936,10 +983,41 @@ def main():
     heartbeat(me["username"])
 
     offset = int(meta_get(c, "offset", 0))
-    last = last_backup = last_gov = 0
+    last = last_backup = last_gov = last_out = 0
     fails = 0
+    asked = {}                                           # chat -> when its last commands came
+
+    def rounds(heard):
+        """whatever is due, between any two messages too, so nobody's commands hold up everybody's alerts. The heartbeat
+        is written only when Telegram answered and the check was made (audit 2026-12-22: it said alive through both failing)"""
+        nonlocal last, last_backup, last_gov, last_out
+        now = time.time()
+        if now - last >= CHECK:
+            last = now; V = vals(); made = False
+            try:
+                made = check(c, V)
+            except Exception as e:
+                c.rollback(); log("check: %s" % e)
+            try:
+                wallets(c, V)
+            except Exception as e:
+                c.rollback(); log("wallets: %s" % e)
+            if made and heard: heartbeat(me["username"])
+            last_out = 0
+        if now - last_gov >= GCHECK:
+            last_gov = now
+            try:
+                govcheck(c)
+            except Exception as e:
+                c.rollback(); log("governors: %s" % e)
+            last_out = 0
+        if now - last_out >= 20:
+            last_out = now
+            flush(c)
+        if now - last_backup >= 3600:
+            last_backup = now; backup(c)
+
     while True:
-        V = vals()
         ups = tg("getUpdates", offset=offset, timeout=25, allowed_updates='["message"]')
         if ups is None:
             # a fast failure (DNS, refused, 401 after a token change, 409 from a
@@ -948,34 +1026,23 @@ def main():
             time.sleep(min(60, 2 ** min(fails, 6)))
         else:
             fails = 0
+        V = vals()
         for u in ups or []:
             offset = u["update_id"] + 1
             meta_set(c, "offset", offset)
             if "message" in u:
-                try:
-                    handle(c, u["message"], V)
-                except Exception as e:
-                    log("handle: %s" % e)
+                now = time.time(); chat = u["message"]["chat"]["id"]
+                asked[chat] = [t for t in asked.get(chat, []) if now - t < 60]
+                if len(asked[chat]) < ANSWERS:
+                    asked[chat].append(now)
+                    try:
+                        handle(c, u["message"], V)
+                    except Exception as e:
+                        c.rollback(); log("handle: %s" % e)
+            rounds(True)
+        for chat in [k for k, ts in asked.items() if not ts or time.time() - ts[-1] >= 60]: del asked[chat]
         drop_gone(c)
-        if time.time() - last >= CHECK:
-            last = time.time()
-            try:
-                check(c, V)
-            except Exception as e:
-                log("check: %s" % e)
-            try:
-                wallets(c, V)
-            except Exception as e:
-                log("wallets: %s" % e)
-            heartbeat(me["username"])
-        if time.time() - last_gov >= GCHECK:
-            last_gov = time.time()
-            try:
-                govcheck(c)
-            except Exception as e:
-                log("governors: %s" % e)
-        if time.time() - last_backup >= 3600:
-            last_backup = time.time(); backup(c)
+        rounds(ups is not None)
 
 
 if __name__ == "__main__":
