@@ -418,3 +418,6 @@ html.embed .rows>.row:not(#z),html.embed .rows>.srow:not(#z){flex-shrink:0}
   html.embed #tool .foot:not(#z):not(#y):not(#x){box-shadow:none}
   html.embed #tool:has(#den) .stage>.tag:not(#z){display:none}
 }
+/* a tool on its own page, on a phone: the foot keeps the room of a three-line reason, so the button never moves when one
+   comes (inside the app the list above gives way instead) */
+@media(max-width:600px){html:not(.embed) .foot:not(#z){min-height:122px;align-content:flex-end}}

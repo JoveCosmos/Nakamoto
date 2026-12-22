@@ -80,6 +80,7 @@ function hero(){
 }
 function fee(){
   var s = G.filter(function(g){ return SEL[g.i]; }), n = ++FEE.n; clearTimeout(FEE.t);
+  if(T.held()) return;
   if(!s.length){ E("fee").textContent = " "; return; }
   E("fee").textContent = "fee: pricing…";
   FEE.t = setTimeout(function(){ T.feePreview(msgs(s.slice(0, PAGE))).then(function(f){ if(n !== FEE.n) return;
@@ -103,7 +104,7 @@ E("go").addEventListener("click", function(){
   })().then(function(){
     E("tool").hidden = true; E("done").hidden = false; E("donen").textContent = done.length + " revoked"; E("donetx").textContent = hashes.length > 1 ? hashes.length + " transactions" : "";
     E("donelink").href = "https://explorer.gatahub.zone/" + T.CHAIN + "/txs/" + hashes[hashes.length - 1]; stg.stop();
-  }).catch(function(e){ E("step").textContent = " "; E("fee").innerHTML = '<span class=bad>' + esc(T.why(e)) + '</span>'; })
+  }).catch(function(e){ E("step").textContent = " "; T.hold('<span class=bad>' + esc(T.why(e)) + '</span>'); })
   .then(function(){ BUSY = false; hero(); });
 });
 E("again").addEventListener("click", function(){ E("done").hidden = true; E("tool").hidden = false; stg.start(); scan(T.wallet()); });

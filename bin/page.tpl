@@ -6415,7 +6415,7 @@ html[data-svs=over] #one #sv-over{display:flex;flex-direction:column;padding:0;b
 .mv-hl{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:20px;row-gap:6px;align-items:baseline}
 .mv-hl>b{grid-column:1/-1;font-size:40px;font-weight:700;line-height:1.05;letter-spacing:-.02em;color:var(--wt)}
 .mv-hl>b.g,.mv-hl i.g{color:var(--sv-teal)}
-.mv-hl i.a{color:var(--sv-amber)}
+.mv-hl>b.a,.mv-hl i.a{color:var(--sv-amber)}
 .mv-hl i{font-style:normal;font-weight:600}
 .mv-hl>span{font-size:14.5px;line-height:1.45;color:var(--ws)}
 .mv-hl>span b{color:var(--wt);font-weight:600}

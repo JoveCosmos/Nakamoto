@@ -53,6 +53,7 @@ function state(){
 }
 function fee(m, n){
   var k = ++FEE.n; clearTimeout(FEE.t);
+  if(T.held()) return;
   if(!m){ E("fee").textContent = n > MAXN ? "at most " + MAXN + " recipients in one transaction" : " "; E("hf").textContent = "0"; E("hw").textContent = "0"; E("hp").textContent = "0%"; return; }
   E("fee").textContent = "fee: pricing…";
   FEE.t = setTimeout(function(){ T.feePreview(m).then(function(f){ if(k !== FEE.n) return; var u = parseInt(f.fee.amount[0].amount, 10), typ = Math.ceil(f.fee.gas * TYPICAL);
@@ -86,8 +87,8 @@ E("go").addEventListener("click", function(){
   T.sign(m, E("memo").value.trim(), function(t){ E("step").textContent = t; }).then(function(r){
     E("tool").hidden = true; E("done").hidden = false; E("donen").textContent = "Sent to " + m.length; E("donetx").textContent = "fee " + T.fmtP(FEE.u) + " PHOTON";
     E("donelink").href = "https://explorer.gatahub.zone/" + T.CHAIN + "/txs/" + r.hash; stg.stop();
-  }).catch(function(e){ E("step").textContent = " "; E("fee").innerHTML = '<span class=bad>' + esc(T.why(e)) + '</span>'; })
-  .then(function(){ BUSY = false; balances(); });
+  }).catch(function(e){ E("step").textContent = " "; T.hold('<span class=bad>' + esc(T.why(e)) + '</span>'); })
+  .then(function(){ BUSY = false; state(); balances(); });
 });
 E("again").addEventListener("click", function(){ E("done").hidden = true; E("tool").hidden = false; ROWS = [{ a: "", x: "" }]; E("paste").value = ""; drawRows(); stg.start(); state(); });
 function balances(){ var w = T.wallet(); if(!w) return; window.__TX.balances(w.address).then(function(b){ if(T.wallet() && T.wallet().address === w.address){ BAL = b; state(); } }).catch(function(){}); }

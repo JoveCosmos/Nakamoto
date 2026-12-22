@@ -110,6 +110,12 @@ function sign(msgs, memo, step){
   return window.__TX.send(W, msgs, memo || "", function(s, x){
     step({ simulating: "pricing the fee", signing: "sign in " + W.name, broadcasting: "sending", pending: "waiting for the block" }[s] || s, x); });
 }
+/* why a transaction did not go through stays on the fee's line until the reader touches the tool or changes wallet: the
+   redraws that follow a failure leave it alone (audit 2026-12-22: it was wiped within 6 ms) */
+var HELD = false;
+function hold(html){ HELD = true; E("fee").innerHTML = html; }
+["input", "change", "click"].forEach(function(t){ document.addEventListener(t, function(ev){ if(HELD && ev.target.closest && ev.target.closest("#tool")) HELD = false; }, true); });
+onWallet.push(function(){ HELD = false; });
 /* a fee preview: the gas simulated for these messages at the chain's price, or 0 when the chain refuses (the page says why) */
 function feePreview(msgs){
   return window.__TX.gasPrices().then(function(){ return window.__TX.account(W.address); })
@@ -152,7 +158,7 @@ if(EMB){
   window.addEventListener("load", function(){ split(); sync(); setInterval(sync, 700); });
 }
 window.T = { why: why, NET: NET, BASE: BASE, CHAIN: CHAIN, E: E, esc: esc, get: get, bechOk: bechOk, conv: conv, names: namesReady, nameOf: nameOf, short: short,
-  govOf: govOf, govName: govName, wallet: function(){ return W; }, onWallet: function(f){ onWallet.push(f); }, connect: connect, drawGate: drawGate, sign: sign, feePreview: feePreview,
+  govOf: govOf, govName: govName, wallet: function(){ return W; }, onWallet: function(f){ onWallet.push(f); }, connect: connect, drawGate: drawGate, sign: sign, feePreview: feePreview, hold: hold, held: function(){ return HELD; },
   fmtP: fmtP, fmtA: fmtA, stage: stage, tok: tok, ours: function(){ return OURS; } };
 })();
 

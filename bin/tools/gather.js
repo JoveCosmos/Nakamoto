@@ -50,7 +50,7 @@ function load(){
     ROWS.sort(function(p, q){ return q.free - p.free; });
     ROWS.forEach(function(r){ if(r.free >= MIN) ON[r.v] = 1; });
     draw(); state();
-  }).catch(function(e){ E("stgtag").textContent = "could not read your stake"; E("fee").innerHTML = '<span class=bad>' + esc(T.why(e)) + '</span>'; });
+  }).catch(function(e){ E("stgtag").textContent = "could not read your stake"; if(!T.held()) E("fee").innerHTML = '<span class=bad>' + esc(T.why(e)) + '</span>'; });
 }
 function day(t){ return new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short" }); }
 function draw(){
@@ -103,6 +103,7 @@ function notes(p){
 /* the fee: each transaction simulated at the chain's price, summed */
 function fee(p){
   var k = ++FEE.n; clearTimeout(FEE.t);
+  if(T.held()) return;
   if(!p){ E("fee").textContent = " "; return; }
   E("fee").textContent = "fee: pricing…";
   FEE.t = setTimeout(function(){
@@ -134,7 +135,7 @@ E("go").addEventListener("click", function(){
     E("donelink").href = "https://explorer.gatahub.zone/" + T.CHAIN + "/txs/" + hashes[hashes.length - 1]; stg.stop();
   }).catch(function(e){
     E("step").textContent = " ";
-    E("fee").innerHTML = '<span class=bad>' + (hashes.length ? hashes.length + " of " + parts.length + " transactions went through. " : "") + esc(T.why(e)) + '</span>';
+    T.hold('<span class=bad>' + (hashes.length ? hashes.length + " of " + parts.length + " transactions went through. " : "") + esc(T.why(e)) + '</span>');
     if(hashes.length) load();
   }).then(function(){ BUSY = false; if(!E("tool").hidden) state(); });
 });

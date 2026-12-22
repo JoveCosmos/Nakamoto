@@ -139,8 +139,9 @@ function call(method, path, bodyObj){
   return new Promise(function(res, rej){
     var x = new XMLHttpRequest(); x.open(method, API + path, true); x.timeout = 20000;
     x.setRequestHeader("content-type", "application/json");
-    x.onload = function(){ var d; try{ d = JSON.parse(x.responseText); }catch(e){ return rej(new Error("bad reply")); }
-      if(x.status >= 200 && x.status < 300) res(d); else rej(new Error(d.message || ("HTTP " + x.status))); };
+    var no = function(m){ var e = new Error(m); e.status = x.status; rej(e); };
+    x.onload = function(){ var d; try{ d = JSON.parse(x.responseText); }catch(e){ return no("bad reply"); }
+      if(x.status >= 200 && x.status < 300) res(d); else no(d.message || ("HTTP " + x.status)); };
     x.onerror = x.ontimeout = function(){ rej(new Error("network unreachable")); };
     x.send(bodyObj ? JSON.stringify(bodyObj) : null);
   });
@@ -211,13 +212,68 @@ function signDoc(acc, fee, msgs, memo){
            fee: { amount: fee.amount, gas: String(fee.gas) }, memo: memo || "", msgs: msgs, sequence: acc.sequence };
 }
 
+/* ── sent, and the answer lost (audit 2026-12-22) ── a reset, the 20 second limit or a 5xx page does not say the node
+   refused the transaction: it may be in the mempool. So its hash is worked out before it is sent and the wait goes on
+   by it; only a clear refusal (a code from the chain, a 4xx) is a failure. One whose fate is still unknown is kept in
+   OPEN: the next press looks it up first when its sequence has been used, and the same messages that already landed
+   are answered with that transaction, never signed a second time. While its sequence is unused only one can land */
+var OPEN = [];
+function txHash(raw){
+  if(typeof crypto === "undefined" || !crypto.subtle) return Promise.resolve("");
+  return crypto.subtle.digest("SHA-256", new Uint8Array(raw)).then(function(h){
+    return Array.from(new Uint8Array(h)).map(function(b){ return ("0" + b.toString(16)).slice(-2); }).join("").toUpperCase(); });
+}
+function shut(hash){ OPEN = OPEN.filter(function(o){ return o.hash !== hash; }); }
+function what(msgs, memo){ return JSON.stringify([msgs, memo || ""]); }
+function deliver(raw, addr, sequence, id, step){
+  step("broadcasting");
+  return txHash(raw).then(function(h){
+    var known = OPEN.some(function(o){ return o.hash === h; });
+    if(h && !known) OPEN.push({ hash: h, addr: addr, seq: Number(sequence), id: id });
+    return call("POST", "/cosmos/tx/v1beta1/txs", { tx_bytes: b64(raw), mode: "BROADCAST_MODE_SYNC" }).then(function(d){
+      var tr = d.tx_response || {};
+      /* code 19: this very transaction is in the mempool already */
+      if(tr.code && tr.code !== 0 && !(tr.code === 19 && h && (!tr.codespace || tr.codespace === "sdk"))){ if(!known) shut(h); throw new Error("rejected: " + (tr.raw_log || ("code " + tr.code))); }
+      return h || tr.txhash;
+    }, function(e){
+      var refused = e.status >= 400 && e.status < 500 && e.status !== 408;
+      if(!h || refused){ if(!known) shut(h); throw e; }
+      return h;
+    });
+  }).then(function(h){
+    step("pending", h);
+    return waitFor(h).then(function(r){ shut(h); return r; }, function(e){ if(!e.open) shut(h); throw e; });
+  });
+}
+/* null, or the transaction with these same messages that did land */
+function landed(addr, sequence, id){
+  var mine = OPEN.filter(function(o){ return o.addr === addr && Number(sequence) > o.seq; });
+  return mine.reduce(function(p, o){ return p.then(function(got){
+    if(got) return got;
+    return lookup(o.hash, 3).then(function(r){ shut(o.hash); return r && !r.failed && o.id === id ? r : null; });
+  }); }, Promise.resolve(null));
+}
+/* what the chain says of a hash: {hash, height, gasUsed, failed} or null when it knows none after some tries (the index
+   is a moment behind the block); an unreadable chain is an error, never "none" */
+function lookup(hash, tries){
+  return found(hash).then(function(r){ if(r || tries <= 1) return r;
+    return new Promise(function(res){ setTimeout(res, 2000); }).then(function(){ return lookup(hash, tries - 1); }); });
+}
+function found(hash){
+  return call("GET", "/cosmos/tx/v1beta1/txs?query=" + encodeURIComponent("tx.hash='" + hash + "'")).then(function(d){
+    var tr = (d.tx_responses || [])[0] || {};
+    if(!tr.height || tr.height === "0") return null;
+    return { hash: hash, height: tr.height, gasUsed: tr.gas_used, failed: tr.code && tr.code !== 0 ? String(tr.raw_log || tr.code) : "" };
+  });
+}
+
 /* wallet: {name, address, pubKey(Uint8Array), signAmino(signDoc)->{signed, signature}} */
 function sendRedelegations(wallet, msgs, memo, onStep, opt){
   var step = onStep || function(){};
-  var acc, fee;
-  return gasPrices().then(function(){ return account(wallet.address); }).then(function(a){ acc = a; step("simulating");
-    return simulate(msgs, memo, wallet.pubKey, acc.sequence).catch(gasFallback);
-  }).then(function(gasUsed){
+  var acc, fee, id = what(msgs, memo);
+  return gasPrices().then(function(){ return account(wallet.address); }).then(function(a){ acc = a; return landed(wallet.address, acc.sequence, id); }).then(function(was){ return was || go(); });
+  function go(){ step("simulating");
+  return simulate(msgs, memo, wallet.pubKey, acc.sequence).catch(gasFallback).then(function(gasUsed){
     fee = feeFor(gasUsed, msgs.length, opt);
     return balances(wallet.address).then(function(b){
       /* a mint's fee comes out of the same ATONE it burns: both must fit */
@@ -233,14 +289,9 @@ function sendRedelegations(wallet, msgs, memo, onStep, opt){
     var f = { gas: parseInt(signed.fee.gas, 10), amount: signed.fee.amount };
     var raw = txRaw(body(signed.msgs, signed.memo), authInfo(wallet.pubKey, parseInt(signed.sequence, 10), f, 127),
                     unb64(r.signature.signature));
-    step("broadcasting");
-    return call("POST", "/cosmos/tx/v1beta1/txs", { tx_bytes: b64(raw), mode: "BROADCAST_MODE_SYNC" });
-  }).then(function(d){
-    var tr = d.tx_response || {};
-    if(tr.code && tr.code !== 0) throw new Error("rejected: " + (tr.raw_log || ("code " + tr.code)));
-    step("pending", tr.txhash);
-    return waitFor(tr.txhash);
+    return deliver(raw, wallet.address, signed.sequence, id, step);
   });
+  }
 }
 /* the same journey in SIGN_MODE_DIRECT (1): SignDoc{body_bytes(1), auth_info_bytes(2),
    chain_id(3), account_number(4)} - the wallet signs the bytes the chain will decode, so
@@ -249,10 +300,10 @@ function sendRedelegations(wallet, msgs, memo, onStep, opt){
 function sendDirect(wallet, msgs, memo, onStep, opt){
   var step = onStep || function(){};
   if(!wallet.signDirect) return sendRedelegations(wallet, msgs, memo, onStep, opt);
-  var acc, fee, bodyB;
-  return gasPrices().then(function(){ return account(wallet.address); }).then(function(a){ acc = a; step("simulating");
-    return simulate(msgs, memo, wallet.pubKey, acc.sequence).catch(gasFallback);
-  }).then(function(gasUsed){
+  var acc, fee, bodyB, id = what(msgs, memo);
+  return gasPrices().then(function(){ return account(wallet.address); }).then(function(a){ acc = a; return landed(wallet.address, acc.sequence, id); }).then(function(was){ return was || go(); });
+  function go(){ step("simulating");
+  return simulate(msgs, memo, wallet.pubKey, acc.sequence).catch(gasFallback).then(function(gasUsed){
     fee = feeFor(gasUsed, msgs.length, opt);
     return balances(wallet.address).then(function(b){
       var short = feeShort(fee, b); if(short) throw short;
@@ -265,32 +316,24 @@ function sendDirect(wallet, msgs, memo, onStep, opt){
   }).then(function(x){
     var signed = x.r.signed || {}, bB = signed.bodyBytes ? Array.from(signed.bodyBytes) : bodyB, aB = signed.authInfoBytes ? Array.from(signed.authInfoBytes) : x.authB;
     var raw = txRaw(bB, aB, unb64(x.r.signature.signature));
-    step("broadcasting");
-    return call("POST", "/cosmos/tx/v1beta1/txs", { tx_bytes: b64(raw), mode: "BROADCAST_MODE_SYNC" });
-  }).then(function(d){
-    var tr = d.tx_response || {};
-    if(tr.code && tr.code !== 0) throw new Error("rejected: " + (tr.raw_log || ("code " + tr.code)));
-    step("pending", tr.txhash);
-    return waitFor(tr.txhash);
+    return deliver(raw, wallet.address, acc.sequence, id, step);
   });
+  }
 }
 /* asked as a search by hash: until the block lands the answer is an empty list, where the lookup by hash answers
    404 and the browser prints every one of those waits as a failed request */
 function waitFor(hash, tries){
   tries = tries || 0;
   return new Promise(function(res){ setTimeout(res, 3000); }).then(function(){
-    return call("GET", "/cosmos/tx/v1beta1/txs?query=" + encodeURIComponent("tx.hash='" + hash + "'")).then(function(d){
-      var tr = (d.tx_responses || [])[0] || {};
-      if(tr.height && tr.height !== "0"){
-        /* in a block but failed there: that is the answer, not a reason to keep asking */
-        if(tr.code && tr.code !== 0){ var bad = new Error("failed in block " + tr.height + ": " + (tr.raw_log || tr.code)); bad.final = true; throw bad; }
-        return { hash: hash, height: tr.height, gasUsed: tr.gas_used };
-      }
-      throw new Error("not yet");
+    return found(hash).then(function(r){
+      if(!r) throw new Error("not yet");
+      /* in a block but failed there: that is the answer, not a reason to keep asking */
+      if(r.failed){ var bad = new Error("failed in block " + r.height + ": " + r.failed); bad.final = true; throw bad; }
+      return { hash: hash, height: r.height, gasUsed: r.gasUsed };
     }).catch(function(e){
       if(e && e.final) throw e;
       if(tries < 20) return waitFor(hash, tries + 1);
-      var w = new Error("Still waiting for the chain to confirm " + hash.slice(0, 12) + "\u2026 It may yet land: check Activity before trying again."); w.final = true; throw w;
+      var w = new Error("Still waiting for the chain to confirm " + hash.slice(0, 12) + "\u2026 It may yet land: check Activity before trying again."); w.final = true; w.open = true; throw w;
     });
   });
 }

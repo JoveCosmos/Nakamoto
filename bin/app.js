@@ -1924,7 +1924,8 @@ rememberGridH();
     }
     fill("", '<span class=sp aria-hidden=true></span>', "Confirming", "", 0);
     return { ok: function(){ fill("ok", OKI, "Confirmed", "", 5000); },
-             fail: function(why){ fill("err", NOI, "Failed", why || "", 9000); },
+             /* sent and not confirmed yet is no failure (tx.js waitFor): the card keeps saying Confirming */
+             fail: function(why){ if(/^Still waiting for the chain/.test(why || "")) fill("", '<span class=sp aria-hidden=true></span>', "Confirming", why, 9000); else fill("err", NOI, "Failed", why || "", 9000); },
              close: close };
   };
 })();
@@ -3853,8 +3854,8 @@ rememberGridH();
   var ATSEL = {}, AT_EDIT = false, AT_FIND = "", AT_OPEN = 0;
   function atStatus(){
     return fetch("pilot/_status.json", { cache: "no-store" }).then(function(r){ return r.ok ? r.json() : null; }).then(function(j){
-      AT.addr = j && j.grantee ? j.grantee : null; AT.dry = !j || j.dry !== false; 
-      return j; }).catch(function(){ AT.addr = null; return null; });
+      if(j) AT.addr = j.grantee || null; AT.dry = !j || j.dry !== false;   /* unreadable: the address read before stands */
+      return j; }).catch(function(){ return null; });
   }
   var REDEL = "/cosmos.staking.v1beta1.MsgBeginRedelegate", DELEG = "/cosmos.staking.v1beta1.MsgDelegate", WDRAW = "/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward";
   function grantType(g){ var a = g && g.authorization || {};
@@ -3899,14 +3900,17 @@ rememberGridH();
      switch, the delegate + withdraw pair is the restake; a revoke names what stands */
   /* answers { grant: the redelegate one or null, grants: all that stand }, for the address
      asked about - the caller keeps it only if that is still the wallet on the page */
-  function atGrant(){
-    var who = window.__ADDR;
+  /* a read that fails is asked again twice, and then says so (failed): never "no grants", which would show a service
+     that is on as Inactive and turn Revoke into a new grant (audit 2026-12-22) */
+  function atGrant(left){
+    var who = window.__ADDR; if(left == null) left = 2;
     if(!AT.addr || !who) return Promise.resolve({ who: who, grant: null, grants: [] });
     return fetch((window.__API || "https://atomone-api.gatadao.com") + "/cosmos/authz/v1beta1/grants?granter=" + who + "&grantee=" + AT.addr + "&pagination.limit=50", { cache: "no-store" })
-      .then(function(r){ return r.json(); })
-      .then(function(d){ var all = d.grants || [], g = null; all.forEach(function(x){ if(grantType(x) === REDEL) g = x; });
+      .then(function(r){ if(!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then(function(d){ if(!Array.isArray(d.grants)) throw new Error("no answer"); var all = d.grants, g = null; all.forEach(function(x){ if(grantType(x) === REDEL) g = x; });
         return Promise.all([g ? grantedAt(who) : null, grantMemos(who)]).then(function(x){ return { who: who, grant: g, grants: all, since: x[0] }; }); })
-      .catch(function(){ return { who: who, grant: null, grants: [] }; });
+      .catch(function(){ if(!left || who !== window.__ADDR) return { who: who, failed: true };
+        return new Promise(function(res){ setTimeout(res, 1500); }).then(function(){ return who === window.__ADDR ? atGrant(left - 1) : { who: who, failed: true }; }); });
   }
   /* when the standing grant was made: the chain keeps only its expiry, so the date is the
      latest MsgGrant this wallet signed to the keeper for redelegation (tx search); null if
@@ -3945,7 +3949,7 @@ rememberGridH();
         return null; })
       .catch(function(){ return null; });
   }
-  function atKeep(r){ if(!r || r.who !== window.__ADDR) return false; AT.known = r.who; AT.grant = r.grant; AT.grants = r.grants; AT.since = r.since || null; return true; }
+  function atKeep(r){ if(!r || r.failed || r.who !== window.__ADDR) return false; AT.known = r.who; AT.grant = r.grant; AT.grants = r.grants; AT.since = r.since || null; return true; }
   /* only grants to our own address (atGrant asks for exactly those) are Autopilot's or Restake's; every other
      authz grant the wallet made - restake bots, any validator's service, GATA's validator included - is foreign
      and ignored: GATA's validator is one validator like any other in this app */
@@ -4242,7 +4246,8 @@ rememberGridH();
   /* ── Restake, its own switch: the claim + delegate pair, for 12 months, capped at what the stake can earn, the
      delegate allow-list = the validators the reader stakes with (and Autopilot's list, when it runs). The keeper
      claims and stakes on the best-paying of them on its own (no admin step), every 12 hours, from 1 ATONE of rewards. ── */
-  function rsOn(){ var g = AT.grants || []; return g.some(function(x){ return grantType(x) === DELEG; }) && g.some(function(x){ return grantType(x) === WDRAW; }); }
+  /* on = the stake grant stands, the one test the card, the switch and the button share */
+  function rsOn(){ return (AT.grants || []).some(function(x){ return grantType(x) === DELEG; }); }
   function rsAllow(){
     var VD = window.__VDBY || {}, pos = window.__POS, out = {};
     (pos ? pos.rows : []).forEach(function(r){ var d = VD[r.id]; if(!r.inactive && d && d.op) out[d.op] = 1; });
@@ -4279,11 +4284,13 @@ rememberGridH();
     var n = window.__notify();
     if(!window.__TX || !window.__canGrant()){ n.fail("Connect a wallet to turn on Restake"); return; }
     RS_BUSY = true; if(btn){ btn.disabled = true; btn.classList.add("busy"); }
-    var done = false;
+    var done = false, was = rsOn();   /* what the card shows and its button says: only that is ever signed */
     return atStatus().then(function(){ return atGrant(); }).then(function(r){
-      atKeep(r);
       if(!AT.addr) throw new Error("Restake opens once GATA's pilot is live");
+      if(!atKeep(r)) throw new Error("Could not read the chain. Try again in a moment.");
       var on = rsOn(), msgs = rsMsgs(!on);
+      /* changed elsewhere since the card was drawn: what was asked for already stands, nothing to sign */
+      if(on !== was) return;
       if(!msgs.length) throw new Error(on ? "Nothing to disable" : "Stake with a validator first");
       return (on ? Promise.resolve([]) : otherRestake()).then(function(rv){
         return window.__TX.sendDirect(window.__WALLET, msgs.concat(rv), on ? "" : "GATA AtomOne Restake" + (RS_ALL ? ", all validators" : ""), function(){}); });
@@ -4312,9 +4319,15 @@ rememberGridH();
     row.hidden = false; atLine();
     /* the grant and the keeper's report together: the Autopilot screen shows when it last
        checked and what it moved without the card having been opened */
-    atStatus().then(function(){ atLine(); if(AT.addr && AT.who === who) Promise.all([atGrant(), atReport()]).then(function(x){
-      if(AT.who !== who || !atKeep(x[0])) return; AT.report = x[1]; b.classList.toggle("on", !!AT.grant); atLine(); draw(); }); });
+    atRead(who);
   };
+  function atRead(who){
+    var b = E("atbtn");
+    atStatus().then(function(){ atLine(); if(AT.addr && AT.who === who) Promise.all([atGrant(), atReport()]).then(function(x){
+      if(AT.who !== who) return;
+      if(!atKeep(x[0])){ if(x[0] && x[0].failed && x[0].who === who && AT.known !== who) setTimeout(function(){ if(AT.who === who && AT.known !== who) atRead(who); }, 10000); return; }   /* not read yet: again until it is */
+      AT.report = x[1]; b.classList.toggle("on", !!AT.grant); atLine(); draw(); }); });
+  }
 
   /* the bells on the two cards: every validator the transaction lands on */
   function alertList(ids){
@@ -4604,7 +4617,7 @@ rememberGridH();
   /* what stands between this reader and the keeper, for the simple view to state */
   window.__atInfo = function(){ return { addr: AT.addr, dry: AT.dry, grant: AT.grant, grants: AT.grants || [],
     days: AT.days, report: AT.report, since: AT.since || null,
-    restake: (AT.grants || []).some(function(x){ return grantType(x) === DELEG; }),
+    restake: rsOn(),
     known: !!window.__ADDR && AT.known === window.__ADDR }; };   /* the grant has been read for this wallet (a first paint must not guess) */
   window.__planDraw = draw;
   draw();
