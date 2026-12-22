@@ -1635,7 +1635,7 @@
       tile("gpf-vote", "Voting", p.vs ? (vy ? pday(p.vs).replace(/ \d{4}$/, "") : pday(p.vs)) + ' to ' + pday(p.ve) : 'Not started', vdays ? vdays + ' days' : '') +
       (t.s ? tile("gpf-cast", "Votes cast", Math.round(t.s / 1e6).toLocaleString("en-US") + ' ATONE') : '') + '</div>' +
       (wide ? '' : pside(p)) +
-      (sm ? '<div class="gp-sum md"><div>' + mdLite(sm) + '</div></div>' : '') + (p.st === "PROPOSAL_STATUS_VOTING_PERIOD" ? voteBox(p) : '');
+      (sm ? '<div class="gp-sum md"><div>' + mdLite(sm, p.st === "PROPOSAL_STATUS_DEPOSIT_PERIOD") + '</div></div>' : '') + (p.st === "PROPOSAL_STATUS_VOTING_PERIOD" ? voteBox(p) : '');
   }
   /* an OPEN proposal's turnout against today's bonded stake, beside the quorum it must reach (audit 2026-10-13:
      a proposal can fail on quorum and the page never said how far it was); closed ones get none, since the bonded
@@ -1649,10 +1649,16 @@
   /* the proposal text, minimally rendered (audit 2026-10-13: raw Markdown read as "# AtomOne v4" and
      "[here](https://...)"): escaped FIRST, then only what this builds - headings, bullet lists, re-flowed
      paragraphs, **bold**, `code`, and [text](https://...) links whose address passed the scheme check */
-  function mdLite(t){
+  /* a link's words are the proposer's own, and may read as our address while it opens another site: the site it really
+     opens stands after them, unless they already begin with it; bdi keeps either from reversing the other. A proposal
+     still collecting its deposit cost next to nothing to submit: no link of it is live (audit 2026-12-22) */
+  function mdLite(t, dead){
     var inl = function(x){
-      x = x.replace(/\[([^\]]{1,120})\]\((https?:\/\/[^\s)<>"']{1,300})\)/g, function(_, a, u){
-        return '<a href="' + u + '" target=_blank rel="noopener noreferrer">' + a + '</a>'; });
+      x = x.replace(/\[([^\]]{1,120})\]\((https?:\/\/[^\s)<>"']{1,300})\)/g, function(all, a, u){
+        var h = ""; try{ h = new URL(u.replace(/&amp;/g, "&")).hostname; }catch(e){}
+        if(!h) return all;
+        var w = a.replace(/^https?:\/\//i, "").toLowerCase(), own = w.indexOf(h) === 0 && /^(\/|$)/.test(w.slice(h.length));
+        return (dead ? '<bdi>' + a + '</bdi>' : '<a href="' + u + '" target=_blank rel="noopener noreferrer"><bdi>' + a + '</bdi></a>') + (own ? '' : ' (<bdi>' + esc(h) + '</bdi>)'); });
       x = x.replace(/\*\*([^*]{1,200})\*\*/g, "<b>$1</b>");
       x = x.replace(/`([^`]{1,200})`/g, "<code>$1</code>");
       return x;
