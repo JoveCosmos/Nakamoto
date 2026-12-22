@@ -48,8 +48,9 @@ Its own policy, whatever the keeper asks:
 - every tx is simulated first and refused when gas x 1.25 passes `ATOMONE_MAX_GAS`; it pays the chain's live gas price
   times 1.25, at most 0.25, and with no price two nodes agree on it is refused; its timeout height is 100 blocks past
   a block an independent node has reached;
-- a signature is made only within 45 seconds of the request's arrival and every request is answered within about 112,
-  inside the 120 the keeper waits. A lost answer to a broadcast is looked for by the transaction's hash, on every node.
+- a signature is made only within 45 seconds of the request's arrival: whatever a node does, a slow list without a last
+  page included, the request is refused then and the queue moves on. Every request is answered within about 112
+  seconds, inside the 120 the keeper waits. A lost answer to a broadcast is looked for by the transaction's hash, on every node.
 
 Shares nothing with the payout signer (`gata-signer`, :8787):
 
@@ -126,7 +127,8 @@ logs every refusal as `exec granter=... refused: <why>` / `restake granter=... r
 the `.prev` copy once a 00:00 or 12:00 UTC run has gone through.
 
 Environment (`signer.env`, all optional except on the testnet box): `BIND`, `PORT`, `ATOMONE_RPC`,
-`CHAIN_ID` (default `atomone-1`; the two-operator rule holds for it and no setting turns it off, another chain id with a single node listed works on that one), `ATOMONE_GAS_HEADROOM` (default 1.25, times the chain's live x/dynamicfee price), `ATOMONE_GAS_PRICE_CAP` (default the number in `ATOMONE_GAS_PRICE`, itself `0.25uphoton`), `MAX_MOVES` (default 60, messages in one request: one transaction, about 20M gas of the block's 100M), `MAX_MOVES_DAY` (default 60, per delegator in any 24 hours; keep it at the keeper's 60), `ATOMONE_MAX_GAS` (default 30000000: 60 moves at ~334k gas each, times the 1.25 margin), `ATOMONE_FEE_DAY_MAX` (default 20000000 uphoton, all fees in any 24 hours; keep it at the keeper's TREASURY_DAY; a value that is not a number above zero stops the signer at start, exit 78).
+`CHAIN_ID` (default `atomone-1`; the two-operator rule holds for it and no setting turns it off, another chain id with a single node listed works on that one), `ATOMONE_GAS_HEADROOM` (default 1.25, times the chain's live x/dynamicfee price), `ATOMONE_GAS_PRICE_CAP` (default the number in `ATOMONE_GAS_PRICE`, itself `0.25uphoton`), `MAX_MOVES` (default 60, messages in one request: one transaction, about 20M gas of the block's 100M), `MAX_MOVES_DAY` (default 60, per delegator in any 24 hours; keep it at the keeper's 60), `ATOMONE_MAX_GAS` (default 30000000: 60 moves at ~334k gas each, times the 1.25 margin), `ATOMONE_FEE_DAY_MAX` (default 20000000 uphoton, all fees in any 24 hours; keep it at the keeper's TREASURY_DAY). A number that is not written in plain digits ("60 moves", "30M", "0,25"), or is too
+small to make sense, stops the signer at start (exit 78) and the journal names the line; none of them has to be set.
 Rotate the secret: re-run step 3's first line, restart, update the app box.
 Retire it: `systemctl disable --now atomone-autopilot-signer`; every grant to its address goes inert.
 

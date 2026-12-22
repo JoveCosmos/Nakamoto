@@ -52,24 +52,39 @@ import { MsgWithdrawDelegatorReward } from "cosmjs-types/cosmos/distribution/v1b
 import { MsgExec } from "cosmjs-types/cosmos/authz/v1beta1/tx";
 import { TxBody, TxRaw } from "cosmjs-types/cosmos/tx/v1beta1/tx";
 
+const log = s => console.log("autopilot-signer: " + s), logErr = s => console.error("autopilot-signer: " + s);
+const die = why => { logErr(why); process.exit(78); };
+// a number from signer.env, or its default when it is not set. (ops review 2026-12-07, all of them since the audit of
+// 2026-12-22) A limit that is not a number switches itself off without a word (60 > NaN is never true), so anything but
+// plain digits, or a value under the least that makes sense, stops the signer at start and says which one
+function setting(name, fallback, least = 1, whole = true) {
+  const text = process.env[name];
+  if (!text) return fallback;
+  if (!(whole ? /^\d{1,15}$/ : /^\d{1,9}(\.\d{1,18})?$/).test(text) || !(Number(text) >= least)) {
+    die(`${name} must be a plain ${whole ? "whole " : ""}number of at least ${least}, not ${JSON.stringify(text)}. Not starting.`);
+  }
+  return Number(text);
+}
+
 const PREFIX = "atone", CHAIN_ID = process.env.CHAIN_ID || "atomone-1";   // testnet: atomone-testnet-1
 const GAS = process.env.ATOMONE_GAS_PRICE || "0.25uphoton";   // the old fixed price: now only the cap's default (GAS_CAP)
+if (!/^\d{1,9}(\.\d{1,18})?uphoton$/.test(GAS) || parseFloat(GAS) < 0.01) die("ATOMONE_GAS_PRICE must read like 0.25uphoton, at least 0.01, not " + JSON.stringify(GAS) + ". Not starting.");
 // (2026-10-09) the chain prices gas itself (x/dynamicfee, 0.01 uphoton at its floor) and every node takes that price, so a
 // fixed 0.25 paid 25 times what was needed. Each transaction now pays the live price times GAS_HEAD, room for the price
 // to rise while it waits for a block. (audit 2026-12-06) 2 became 1.25: the price sat at the 0.01 floor for every one of
 // 4,195 transactions in 30 days (blocks near 0.1% full; it rises only past 50%), and a price that outruns the headroom
 // only refuses the transaction (the ante fails before any fee is taken) and the keeper tries again
-const GAS_HEAD = +(process.env.ATOMONE_GAS_HEADROOM || 1.25);
+const GAS_HEAD = setting("ATOMONE_GAS_HEADROOM", 1.25, 1, false);
 // (audit 2026-10-13) the live price times the headroom is CAPPED at the old fixed price: x/dynamicfee can climb
-// 1.5x per congested block, and a runaway must cost at most what the
-// fixed-price days did, never the treasury. 0.25 uphoton/gas caps a 30M-gas transaction at 7.5 PHOTON.
-const GAS_CAP = +(process.env.ATOMONE_GAS_PRICE_CAP || parseFloat(GAS) || 0.25);
+// 1.5x per congested block, and a runaway must cost at most what the fixed-price days did, never the treasury. 0.25
+// uphoton/gas caps a 30M-gas transaction at 7.5 PHOTON. Under the chain's floor, 0.01, every transaction is refused
+const GAS_CAP = setting("ATOMONE_GAS_PRICE_CAP", parseFloat(GAS), 0.01, false);
 // our own node first (the first broadcast goes there), then nodes run by others: see "the nodes" below
 const RPCS = (process.env.ATOMONE_RPC || "https://atomone-rpc.gatadao.com,https://atomone-rpc.allinbits.com,https://atomone-rpc.publicnode.com").split(",").map(s => s.trim()).filter(Boolean);
-const BIND = process.env.BIND || "10.9.0.2", PORT = +(process.env.PORT || 8788);
-const MAX_MOVES = +(process.env.MAX_MOVES || 60);              // messages in one request (one transaction); 60 moves ~ 20M gas of the block's 100M
-const MAX_MOVES_DAY = +(process.env.MAX_MOVES_DAY || 60);      // per delegator in any 24 hours; MUST match keeper.py (operator, 2026-10-01)
-const MAX_GAS = +(process.env.ATOMONE_MAX_GAS || 30_000_000);   // after GAS_MARGIN; 7 redelegations used 2.4M
+const BIND = process.env.BIND || "10.9.0.2", PORT = setting("PORT", 8788);
+const MAX_MOVES = setting("MAX_MOVES", 60);              // messages in one request (one transaction); 60 moves ~ 20M gas of the block's 100M
+const MAX_MOVES_DAY = setting("MAX_MOVES_DAY", 60);      // per delegator in any 24 hours; MUST match keeper.py (operator, 2026-10-01)
+const MAX_GAS = setting("ATOMONE_MAX_GAS", 30_000_000);   // after GAS_MARGIN; 7 redelegations used 2.4M
 // the gas limit is the simulation times GAS_MARGIN, and the whole limit is paid. (audit 2026-12-06) 1.4 became 1.25:
 // 7,561 transactions used at most 1.065 times their simulation (p99.9 1.055); running out of gas is the costly
 // failure (the fee is paid and nothing happens), so the margin stays well above that
@@ -77,13 +92,7 @@ const GAS_MARGIN = 1.25;
 // (operator, 2026-12-07) the treasury's day: the fee of every transaction this account signs, whatever becomes of it,
 // all delegators together. The transaction that crosses the line has gone, so a day can end up to one transaction
 // over; keeper.py TREASURY_DAY holds at the same line first, this is the line no bug there can pass
-const FEE_DAY_MAX = +(process.env.ATOMONE_FEE_DAY_MAX || 20_000_000);   // uphoton: 20 PHOTON in any 24 hours
-if (!Number.isFinite(FEE_DAY_MAX) || FEE_DAY_MAX <= 0) {
-  // (ops review 2026-12-07) the line meant to hold when everything else is wrong: a value that is not a number would
-  // switch it off without a word (spent > NaN is never true), so the signer does not start
-  console.error("autopilot-signer: ATOMONE_FEE_DAY_MAX must be a number of uphoton above zero, not " + JSON.stringify(process.env.ATOMONE_FEE_DAY_MAX));
-  process.exit(78);
-}
+const FEE_DAY_MAX = setting("ATOMONE_FEE_DAY_MAX", 20_000_000);   // uphoton: 20 PHOTON in any 24 hours
 const TIMEOUT_BLOCKS = 100;                                       // a tx not in a block by then can never land
 // the clock of one request, all inside the 120 s keeper.py waits for an answer: a signature only within SIGN_MS of the
 // request's arrival (a slow node or a long queue: refused, nothing signed), and an answer by ANSWER_MS whatever happens
@@ -115,8 +124,6 @@ function authorised(h) {
 }
 
 const sleep = ms => new Promise(done => setTimeout(done, ms));
-const log = s => console.log("autopilot-signer: " + s), logErr = s => console.error("autopilot-signer: " + s);
-const die = why => { logErr(why); process.exit(78); };
 
 // ---- the nodes (audit 2026-12-22) ----
 // Our own public RPC is on the app box, the machine this signer guards against, so all our names together count as one
@@ -188,7 +195,17 @@ const standing = seen => NODES.map(n => {
 const CATCHUP_MS = 15_000;
 let landedAt = 0;
 const view = () => ({ from: Date.now(), height: 0, ok: new Set() });
-async function pin(v, least = 0) {
+// every wait on the nodes before a signature goes through here: the answer, or the refusal once the request's time to
+// sign is over (ops review 2026-12-22: a list sent slowly and without a last page held the queue for 162 s)
+const late = v => Date.now() > v.from + SIGN_MS;
+const tooSlow = what => new Error(`rpc: too slow, ${what} not read in time, nothing signed`);
+function inTime(v, what, answer) {
+  let t;
+  const over = new Promise((_, no) => { t = setTimeout(() => no(tooSlow(what)), Math.max(0, v.from + SIGN_MS - Date.now())); });
+  return Promise.race([answer, over]).finally(() => clearTimeout(t));
+}
+const pin = (v, least) => inTime(v, "the height", standAt(v, least));
+async function standAt(v, least = 0) {
   const t0 = Date.now();
   let own = 0;   // where our own node stood when it first answered, not where it has got to since
   for (let round = 1; ; round++) {
@@ -196,19 +213,21 @@ async function pin(v, least = 0) {
     own ||= seen.find(x => x.op === "ours")?.height || 0;
     const want = Math.max(landedAt, least, own - h <= HEIGHT_TOL ? own : 0);
     if (h && (h >= want || Date.now() > t0 + CATCHUP_MS)) { if (h < landedAt) landedAt = 0; v.height = h; return; }
-    if (!h && (round >= 3 || Date.now() > v.from + SIGN_MS)) throw new Error(`rpc: no ${QUORUM} nodes stand together: ` + standing(seen));
+    if (late(v)) throw tooSlow("the height");
+    if (!h && round >= 3) throw new Error(`rpc: no ${QUORUM} nodes stand together: ` + standing(seen));
     await sleep(h ? 400 : 1000);
   }
 }
 // one fact at v.height, asked of every node: the answer QUORUM operators give, as soon as they have given it. State at a
-// height is the same on every node, so honest answers are equal to the letter; anything else is refused
-async function agree(v, what, read) {
-  if (Date.now() > v.from + SIGN_MS) throw new Error("rpc: too slow, " + what + " not read in time, nothing signed");
+// height is the same on every node, so honest answers are equal to the letter; anything else is refused. Past the
+// request's time nothing more is asked, so a list without a last page ends there too
+const agree = (v, what, read) => inTime(v, what, askAll(v, what, read));
+function askAll(v, what, read) {
   return new Promise((resolve, reject) => {
     const said = new Map(), notes = [];
     let left = NODES.length, done = false;
     for (const n of NODES) (async () => {
-      const get = () => ask(n, c => read(QueryClient.withExtensions({ abciQuery: p => c.abciQuery({ ...p, height: v.height }) },
+      const get = () => ask(n, c => read(QueryClient.withExtensions({ abciQuery: p => late(v) ? Promise.reject(tooSlow(what)) : c.abciQuery({ ...p, height: v.height }) },
         setupAuthExtension, setupAuthzExtension, setupDistributionExtension, setupSlashingExtension, setupStakingExtension)));
       try {
         // a second try for a hiccup, or for a node one block behind
@@ -516,11 +535,11 @@ async function signChecked(v, granter, msgs, memo, moving) {
   if (spent > FEE_DAY_MAX) return { refused: `treasury fee limit: ${(spent / 1e6).toFixed(4)} PHOTON in 24 hours, over ${FEE_DAY_MAX / 1e6}; opens ${new Date(feeOpens(feeLog, Date.now())).toISOString().slice(0, 19)}Z` };
   const price = Number(await agree(v, "the gas price", chainPrice)) / 1e18;
   const { accountNumber, sequence } = await agree(v, "this account", async q => { const a = accountFromAny(await q.auth.account(SENDER)); return { accountNumber: a.accountNumber, sequence: a.sequence }; });
-  const limit = Math.ceil(await gasOf(v, msgs, memo) * GAS_MARGIN);
+  const limit = Math.ceil(await inTime(v, "the gas", gasOf(v, msgs, memo)) * GAS_MARGIN);
   if (limit > MAX_GAS) return { refused: `gas ${limit} is more than the ceiling ${MAX_GAS}` };
   const fee = calculateFee(limit, GasPrice.fromString(Math.min(price * GAS_HEAD, GAS_CAP).toFixed(9) + "uphoton")), timeout = v.height + TIMEOUT_BLOCKS;
   // the caller may have given up on a request this old, and would not know of what it signs
-  if (Date.now() > v.from + SIGN_MS) throw new Error("rpc: too slow, nothing signed");
+  if (late(v)) throw tooSlow("the last answer");
   try { capRecord(capLog, granter, moving, Date.now()); feeRecord(feeLog, Number(fee.amount[0].amount), Date.now()); }
   catch (e) { throw new Error("the day's count cannot be kept on disk, nothing signed: " + (e.code || e.message)); }
   const bytes = TxRaw.encode(await OFFLINE.sign(SENDER, msgs, fee, memo, { accountNumber, sequence, chainId: CHAIN_ID }, BigInt(timeout))).finish();
